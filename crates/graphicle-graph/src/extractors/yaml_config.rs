@@ -15,7 +15,6 @@ use crate::{fsutil, ids::normalize_id, io_compat, python_compat};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
-    io::Read,
     path::{Path, PathBuf},
 };
 
@@ -763,17 +762,14 @@ fn empty(key: &str, value: impl Into<Value>) -> Value {
 
 /// `extract_yaml`: structural nodes and edges of a `.yaml`/`.yml` file.
 pub fn extract_yaml(path: &Path) -> Value {
-    let mut raw = Vec::new();
-    let read = std::fs::File::open(path)
-        .and_then(|file| file.take((YAML_MAX_BYTES + 1) as u64).read_to_end(&mut raw));
-    if let Err(error) = read {
-        return empty("error", io_compat::read_error(&error, path));
-    }
-    // The failures below are the content's: the same bytes fail the same way.
     let refused = |reason: String| crate::extract::content_failure(empty("error", reason));
-    if raw.len() > YAML_MAX_BYTES {
-        return refused("yaml file too large to index".into());
-    }
+    let raw = match fsutil::read_source_bounded(path, YAML_MAX_BYTES as u64) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
+            return refused("yaml file too large to index".into());
+        }
+        Err(error) => return empty("error", io_compat::read_error(&error, path)),
+    };
     let text = decode_ignoring_errors(&raw);
     if let Some(c) = non_printable(&text) {
         return refused(format!(

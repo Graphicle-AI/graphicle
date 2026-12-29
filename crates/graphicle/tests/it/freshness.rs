@@ -589,9 +589,9 @@ fn mcp_tool_calls_sync_changed_files_before_answering() {
 
 /// The HTTP MCP endpoint of `graphicle serve` refreshes a changed folder
 /// before a tool call as `graphicle mcp` does, for a caller of the data
-/// folder's own workspace who may read the project (an agent's key too):
-/// the sync runs as that folder's owner. A caller of another workspace
-/// changes nothing.
+/// folder's own workspace with `collect` or `owner` authority: the sync runs
+/// as that folder's owner. Callers without `collect` (`reader`, `agent`) and
+/// callers of another workspace change nothing.
 #[tokio::test]
 async fn http_mcp_tool_calls_sync_changed_files_before_answering() {
     use axum::{body::Body, http::Request};
@@ -613,6 +613,14 @@ async fn http_mcp_tool_calls_sync_changed_files_before_answering() {
         )
         .unwrap();
     let agent = s(&agent, "capability").to_string();
+    let collector = store
+        .grant(
+            workspace,
+            owner,
+            &json!({"role":"collector","label":"a collector"}),
+        )
+        .unwrap();
+    let collector = s(&collector, "capability").to_string();
     let other = store.create_workspace("Another").unwrap();
     let app = graphicle_runtime::api::router(
         graphicle_runtime::api::App::new(
@@ -644,7 +652,7 @@ async fn http_mcp_tool_calls_sync_changed_files_before_answering() {
             serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null)
         }
     };
-    let quiet = call(workspace.to_string(), agent.clone()).await;
+    let quiet = call(workspace.to_string(), collector.clone()).await;
     assert!(
         quiet["result"]["structuredContent"]
             .get("folder_freshness")
@@ -667,8 +675,17 @@ async fn http_mcp_tool_calls_sync_changed_files_before_answering() {
         "{refused:#}"
     );
     assert_eq!(h.state(&project).0, before);
-    // The agent's key: the change is synced first and reported.
-    let second = call(workspace.to_string(), agent.clone()).await;
+    // An agent credential without `collect` does not trigger folder freshness sync.
+    let agent_reply = call(workspace.to_string(), agent).await;
+    assert!(
+        agent_reply["result"]["structuredContent"]
+            .get("folder_freshness")
+            .is_none(),
+        "{agent_reply:#}"
+    );
+    assert_eq!(h.state(&project).0, before);
+    // A collector's key: the change is synced first and reported.
+    let second = call(workspace.to_string(), collector).await;
     let packet = &second["result"]["structuredContent"];
     assert_eq!(
         packet["folder_freshness"]["status"], "refreshed",

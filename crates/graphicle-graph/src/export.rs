@@ -156,6 +156,7 @@ pub fn yaml_str(value: &Value) -> String {
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
             '\0' => out.push_str("\\0"),
+            '\u{85}' => out.push_str("\\x85"),
             '\u{2028}' => out.push_str("\\L"),
             '\u{2029}' => out.push_str("\\P"),
             c if (c as u32) < 0x20 || c == '\u{7f}' => {
@@ -168,7 +169,9 @@ pub fn yaml_str(value: &Value) -> String {
 }
 pub fn strip_xml_illegal(s: &str) -> String {
     s.chars()
-        .filter(|c| *c >= ' ' || ['\t', '\n', '\r'].contains(c))
+        .filter(|c| {
+            (*c >= ' ' || matches!(c, '\t' | '\n' | '\r')) && !matches!(c, '\u{fffe}' | '\u{ffff}')
+        })
         .collect()
 }
 pub fn cypher_escape(s: &str) -> String {

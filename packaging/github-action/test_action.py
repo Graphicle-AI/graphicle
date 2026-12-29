@@ -148,7 +148,7 @@ class Review(unittest.TestCase):
         self.addCleanup(root.cleanup)
         runner = Runner(root.name)
         # graphicle records its arguments and the key it sees; review prints the payload.
-        runner.tool('graphicle', f'''echo "key=${{MODEL_API_KEY:-none}} $*" >> "$CALLS"
+        runner.tool('graphicle', f'''echo "key=${{MODEL_API_KEY:-none}} ignore_db=${{GRAPHICLE_IGNORE_DB_PROFILES:-0}} $*" >> "$CALLS"
 for a in "$@"; do if [ "$a" = review ]; then echo '{json.dumps(PAYLOAD)}'; fi; done
 ''')
         full = {'MODEL_API_KEY': 'k', 'MODEL': 'muse-spark-1.3', 'PRICE': '{"input":1.25,"output":4.25,"cached_input":0.15}',
@@ -160,14 +160,14 @@ for a in "$@"; do if [ "$a" = review ]; then echo '{json.dumps(PAYLOAD)}'; fi; d
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         calls = runner.calls.read_text().splitlines()
         data, config = runner.temp / 'graphicle-data', runner.temp / 'graphicle-models.json'
-        prefix = f'key=k --data-dir {data} --config {config} '
+        prefix = f'key=k ignore_db=1 --data-dir {data} --config {config} '
         self.assertEqual([c[len(prefix):] for c in calls], [
             'config set model meta:muse-spark-1.3',
             'config set models.meta.price {"input":1.25,"output":4.25,"cached_input":0.15}',
             'config set models.meta.output_limit 16000',
             'config set models.meta.max_cost_per_call 0.50',
             'sync . --quiet',
-            f'review --base {"a" * 40} --head {"b" * 40} --format github --budget 200000 --max-comments 10',
+            f'review --model meta --base {"a" * 40} --head {"b" * 40} --format github --budget 200000 --max-comments 10',
             'usage'])
         self.assertEqual(json.loads((runner.temp / 'graphicle-review.json').read_text()), PAYLOAD)
         self.assertEqual(runner.outputs(), {'comments': '1'})

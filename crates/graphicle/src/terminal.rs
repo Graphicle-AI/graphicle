@@ -949,14 +949,35 @@ pub fn headless_with(var: &dyn Fn(&str) -> Option<OsString>) -> bool {
     }
 }
 
+/// Sanitize text for terminal output using [`graphicle::terminal_text::plain`].
+pub fn printable(text: &str) -> String {
+    graphicle::terminal_text::plain(text)
+}
+
 /// Open `url` (the app with a one-time sign-in) in a browser; print it when
 /// no browser is available ([`headless`]) or none starts.
 pub fn show_url(url: &str) -> Result<()> {
     let plain = url.split_once("/#").map_or(url, |(base, _)| base);
-    if !headless() && local::open_url(url).is_ok() {
+    if !url.contains("/#session=") && !headless() && local::open_url(url).is_ok() {
         eprintln!("graphicle: opened {plain} in your browser");
         return Ok(());
     }
+    show_headless_url(url)
+}
+
+/// Open `url` using a `0600` local HTML handoff file under `directory` when a
+/// browser is available so `#session=<ticket>` never appears on process `argv`.
+/// Falls back to headless stdout output when no browser is available.
+pub fn show_url_in(directory: &Path, url: &str) -> Result<()> {
+    let plain = url.split_once("/#").map_or(url, |(base, _)| base);
+    if !headless() && local::open_browser_handoff(directory, url).is_ok() {
+        eprintln!("graphicle: opened {plain} in your browser");
+        return Ok(());
+    }
+    show_headless_url(url)
+}
+
+fn show_headless_url(url: &str) -> Result<()> {
     let mut text = format!(
         "Open this address in your browser (it signs you in once, within 3 minutes):\n  {url}"
     );

@@ -3,13 +3,22 @@
   "sha256": "228901ce64c2b08feabfeeb687d6eb9450825bb8bd8cdf9caffffb9e7939614a",
   "files": {
     "grammar/parser.c": "d7fb06efcbc0179528c47af1f3361d421c33dc56079ada3e8456a6fc1e4c58be",
-    "grammar/scanner.c": "3cedecaad3e5f8461e4e3f7fb253e5c22acb0bd2297ecea38b52f4cf66512210",
+    "grammar/scanner.c": "3549a19f5e1b761430938884347188ee8cb235fdb187cebf2b385cb442f6c1bd",
     "grammar/tree_sitter/parser.h": "64720a93d46ad7eb27cac63d142e1c7575c3b7207c15e4899cf0243aaff0c033",
     "grammar/tree_sitter/alloc.h": "55fa70dbab101b72fb87c80d9fa51ee61ab6b94edbff0a73b1f382924a891c71",
     "grammar/tree_sitter/array.h": "6ea7e03b02b5654e49bc6c4681d6eeaf30e38de70547b46bb0128f8c84957f9c",
-    "LICENSE": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+    "LICENSE": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
+    "scanner-hardening.patch": "7f388515c3cac1218e0a7b1e6c88b60d36200788c2a8ee6c6786bb6e384a238c"
   },
-  "note": "tree-sitter-language-pack 0.11.0 bundled Erlang parser (ABI 14).",
+  "note": "tree-sitter-language-pack 0.11.0 bundled Erlang parser (ABI 14). Every file is the archive's except grammar/scanner.c, which carries the patch: the quotes of a delimiter are counted in 32 bits, and a delimiter that ran to the end of the file unclosed is not searched there again, nor any after 8 such delimiters.",
+  "patched": {
+    "grammar/scanner.c": {
+      "upstream_sha256": "3cedecaad3e5f8461e4e3f7fb253e5c22acb0bd2297ecea38b52f4cf66512210",
+      "patch": "scanner-hardening.patch",
+      "patch_sha256": "7f388515c3cac1218e0a7b1e6c88b60d36200788c2a8ee6c6786bb6e384a238c",
+      "patch_source": "written for this repository"
+    }
+  },
   "grammar": {
     "repo": "https://github.com/WhatsApp/tree-sitter-erlang",
     "rev": "a260cb65eaa6e055289a34434f98c3aae6137ed5"

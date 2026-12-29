@@ -11,7 +11,7 @@ pub struct ReferencePattern<'a> {
 }
 use super::base::{file_stem, make_id};
 use crate::{Result, fsutil, path_syntax, unicode15::WORD_RANGES};
-use fancy_regex::Regex;
+use regex::Regex;
 use serde_json::{Value, json};
 use std::{collections::HashSet, path::Path, sync::LazyLock};
 
@@ -66,7 +66,7 @@ fn compile(pattern: &str) -> Regex {
             .map(|(a, b)| format!(r"\u{{{a:x}}}-\u{{{b:x}}}"))
             .collect::<String>()
     );
-    let boundary = r"(?:(?<!\w)(?=\w)|(?<=\w)(?!\w))";
+    let boundary = r"\b";
     Regex::new(
         &pattern
             .replace(r"[\s\S]", "(?s:.)")
@@ -87,7 +87,7 @@ const DIRECTIVE_CONDITION: &str = concat!(
 );
 fn directive(kind: &str) -> String {
     format!(
-        r#"(?m)^\s*{kind}\s+(?P<quote>['"])(?P<uri>[^'"]+)\k<quote>(?P<branches>(?:\s*{DIRECTIVE_CONDITION}{DIRECTIVE_QUOTED})*)"#
+        r#"(?m)^\s*{kind}\s+(?:'([^'\n]+)'|"([^"\n]+)")(?P<branches>(?:\s*{DIRECTIVE_CONDITION}{DIRECTIVE_QUOTED})*)"#
     )
 }
 struct Patterns {
@@ -107,7 +107,6 @@ struct Patterns {
     annotation: Regex,
     function_annotation: Regex,
     typedef: Regex,
-    legacy_typedef: Regex,
     typedef_line: Regex,
     typedef_target: Regex,
     extension: Regex,
@@ -154,16 +153,8 @@ static P: LazyLock<Patterns> = LazyLock::new(|| Patterns {
     ),
     // `typedef Name<T> = <type>;`, whose type may be a function type with
     // parentheses, and the legacy `typedef int Compare(Object a, Object b);`
-    // (0.9.93, #4582). Return-type tokens cannot hold whitespace, so a long
-    // line that never reaches `(` fails in linear time.
+    // (0.9.93, #4582). Legacy typedefs are scanned linearly in `find_legacy_typedefs`.
     typedef: compile(r"(?m)^\s*typedef\s+(\w+)\s*(?:<([^>]+)>)?\s*=\s*([^;]+);"),
-    // A token may carry one parameter list, so a function-typed return type
-    // (`typedef int Function(int) Make();`) is skipped whole, and the name is
-    // never `Function` (Graphify 0.9.109, #4641).
-    legacy_typedef: compile(&format!(
-        r"(?m)^[ \t]*typedef[ \t]+(?:[{w}<>,.?]+(?:\([^()\n]*\)[{w}<>,.?]*)?[ \t]+)*?(?!Function\b)(\w+)[ \t]*(?:<[^>\n]+>)?[ \t]*\(",
-        w = word_chars()
-    )),
     // `_TYPEDEF_LINE.match(...)`: a match the typedef step declared.
     typedef_line: compile(r"^\s*typedef\b"),
     // `re.fullmatch(r"([\w.]+)\s*(?:<.*>)?\s*\??", target, re.DOTALL)`.
@@ -191,7 +182,7 @@ static P: LazyLock<Patterns> = LazyLock::new(|| Patterns {
     import: compile(&directive("import")),
     export: compile(&directive("export")),
     import_branch: compile(&format!(
-        r#"{DIRECTIVE_CONDITION}(?P<quote>['"])(?P<uri>[^'"]+)\k<quote>"#
+        r#"{DIRECTIVE_CONDITION}(?:'([^'\n]+)'|"([^"\n]+)")"#
     )),
     generic: compile(r"\b\w+<([a-zA-Z0-9_.]+(?:<[a-zA-Z0-9_.,\s<>]+>)?)\s*>\s*\("),
     // `_DART_DECL_BODY_RE`, `_DART_DECL_PREFIX_RE`, `_DART_EXPR_PREFIX_RE`
@@ -203,15 +194,90 @@ static P: LazyLock<Patterns> = LazyLock::new(|| Patterns {
     // A generic function or method declaration `name<T>(`.
     generic_declaration: compile(r"\b\w+\s*<([^>\n;]+)>\s*\("),
 });
-fn captures<'a>(pattern: &Regex, text: &'a str) -> Result<Vec<fancy_regex::Captures<'a>>> {
-    pattern
+fn captures<'a>(pattern: &Regex, text: &'a str) -> Result<Vec<regex::Captures<'a>>> {
+    Ok(pattern
         .captures_iter(text)
         .inspect(|_| super::base::checkpoint())
-        .map(|r| r.map_err(crate::Error::from))
-        .collect()
+        .collect())
 }
-fn find<'a>(pattern: &Regex, text: &'a str) -> Result<Option<fancy_regex::Captures<'a>>> {
-    pattern.captures(text).map_err(crate::Error::from)
+fn find<'a>(pattern: &Regex, text: &'a str) -> Result<Option<regex::Captures<'a>>> {
+    Ok(pattern.captures(text))
+}
+
+fn find_legacy_typedefs(src: &str) -> Vec<(String, usize)> {
+    let mut out = Vec::new();
+    let mut line_start = 0usize;
+    for raw_line in src.split_inclusive('\n') {
+        let line = raw_line.trim_end_matches(['\r', '\n']);
+        let trimmed = line.trim_start_matches([' ', '\t']);
+        let leading = line.len() - trimmed.len();
+        if let Some(after_kw) = trimmed.strip_prefix("typedef")
+            && after_kw.starts_with([' ', '\t'])
+        {
+            let rest_start = line_start + leading + "typedef".len();
+            let rest = &src[rest_start..line_start + line.len()];
+            let mut i = 0usize;
+            let bytes = rest.as_bytes();
+            let mut last_ident: Option<(&str, usize)> = None;
+            while i < rest.len() {
+                let b = bytes[i];
+                if b == b'=' {
+                    break;
+                }
+                if b == b'(' {
+                    if let Some((name, abs_start)) = last_ident
+                        && name != "Function"
+                    {
+                        out.push((name.to_string(), abs_start));
+                        break;
+                    }
+                    let mut depth = 1usize;
+                    i += 1;
+                    while i < rest.len() && depth > 0 {
+                        match bytes[i] {
+                            b'(' => depth += 1,
+                            b')' => depth -= 1,
+                            _ => {}
+                        }
+                        i += 1;
+                    }
+                    last_ident = None;
+                    continue;
+                }
+                if b == b'<' {
+                    let mut depth = 1usize;
+                    i += 1;
+                    while i < rest.len() && depth > 0 {
+                        match bytes[i] {
+                            b'<' => depth += 1,
+                            b'>' => depth -= 1,
+                            _ => {}
+                        }
+                        i += 1;
+                    }
+                    continue;
+                }
+                let ch = rest[i..].chars().next().unwrap();
+                if ch.is_alphanumeric() || ch == '_' {
+                    let tok_start = i;
+                    i += ch.len_utf8();
+                    while i < rest.len() {
+                        let next_ch = rest[i..].chars().next().unwrap();
+                        if next_ch.is_alphanumeric() || next_ch == '_' {
+                            i += next_ch.len_utf8();
+                        } else {
+                            break;
+                        }
+                    }
+                    last_ident = Some((&rest[tok_start..i], rest_start + tok_start));
+                } else {
+                    i += ch.len_utf8();
+                }
+            }
+        }
+        line_start += raw_line.len();
+    }
+    out
 }
 pub fn clean_comments(source: &str) -> Result<String> {
     let mut clean = String::new();
@@ -968,13 +1034,8 @@ impl Output<'_> {
         // plain named type references it (a function type's leading name is
         // its return type). Most files declare none: one substring test skips
         // both scans.
-        let patterns: &[&Regex] = if src.contains("typedef") {
-            &[&P.typedef, &P.legacy_typedef]
-        } else {
-            &[]
-        };
-        for (index, pattern) in patterns.iter().enumerate() {
-            for m in captures(pattern, src)? {
+        if src.contains("typedef") {
+            for m in captures(&P.typedef, src)? {
                 let name = m.get(1).unwrap();
                 let line = self.line(name.start());
                 if self
@@ -984,12 +1045,9 @@ impl Output<'_> {
                     continue;
                 }
                 let id = self.declaration(name.as_str(), line);
-                if index != 0 {
-                    continue;
-                }
                 let params = parse_type_params(m.get(2).map_or("", |g| g.as_str()))?;
                 let target = trim(m.get(3).unwrap().as_str());
-                let Some(named) = P.typedef_target.captures(target)? else {
+                let Some(named) = P.typedef_target.captures(target) else {
                     continue;
                 };
                 let typ = named.get(1).unwrap().as_str().rsplit('.').next().unwrap();
@@ -1000,6 +1058,13 @@ impl Output<'_> {
                 {
                     self.reference(&id, typ, "references", Some("typedef"), line);
                 }
+            }
+            for (name, offset) in find_legacy_typedefs(src) {
+                let line = self.line(offset);
+                if self.defined.contains(&make_id([self.stem.as_str(), &name])) {
+                    continue;
+                }
+                self.declaration(&name, line);
             }
         }
         for m in captures(&P.extension, src)? {
@@ -1206,11 +1271,11 @@ impl Output<'_> {
         let src = self.src;
         for (pattern, relation) in [(&P.import, "imports"), (&P.export, "exports")] {
             for m in captures(pattern, src)? {
-                let uri = m.name("uri").unwrap();
+                let uri = m.get(1).or_else(|| m.get(2)).unwrap();
                 let mut uris = vec![(uri.as_str(), uri.start(), None)];
                 if let Some(branches) = m.name("branches") {
                     for branch in captures(&P.import_branch, branches.as_str())? {
-                        let uri = branch.name("uri").unwrap();
+                        let uri = branch.get(1).or_else(|| branch.get(2)).unwrap();
                         uris.push((
                             uri.as_str(),
                             branches.start() + uri.start(),

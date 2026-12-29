@@ -279,40 +279,44 @@ pub fn graphify_name(name: &str) -> bool {
 /// AGENTS.md text (Graphify's own marker): its heading to the line before
 /// the next heading of level 1 or 2 (`# `, `## `) or HTML comment line
 /// (another tool's marker), outside fenced code blocks, without the blank
-/// lines that end it. Whatever follows the section is never part of it.
+/// lines that end it. Whatever follows the section is never part of it. A
+/// fence that is never closed hides neither the section nor its end.
 pub fn graphify_section(text: &str) -> Option<(usize, usize)> {
     let lines: Vec<&str> = text.split('\n').collect();
-    let start = lines
-        .iter()
-        .position(|line| line.trim().eq_ignore_ascii_case("## graphify"))?;
-    let mut fence: Option<&str> = None;
-    let mut end = lines.len();
-    for (i, line) in lines.iter().enumerate().skip(start + 1) {
-        let trimmed = line.trim_start();
-        let marker = ["```", "~~~"]
-            .into_iter()
-            .find(|marker| trimmed.starts_with(marker));
-        match (fence, marker) {
-            (Some(open), Some(marker)) if marker == open => {
-                fence = None;
-                continue;
-            }
-            (Some(_), _) => continue,
-            (None, Some(marker)) => {
-                fence = Some(marker);
-                continue;
-            }
-            (None, None) => {}
-        }
-        if line.starts_with("# ") || line.starts_with("## ") || trimmed.starts_with("<!--") {
-            end = i;
-            break;
-        }
-    }
+    let start = outside_fences(&lines, 0, |line| {
+        line.trim().eq_ignore_ascii_case("## graphify")
+    })?;
+    let mut end = outside_fences(&lines, start + 1, |line| {
+        let no_indent = line.trim_start_matches(' ');
+        let indent = line.len() - no_indent.len();
+        (indent <= 3 && (no_indent.starts_with("# ") || no_indent.starts_with("## ")))
+            || line.trim_start().starts_with("<!--")
+    })
+    .unwrap_or(lines.len());
     while end > start + 1 && lines[end - 1].trim().is_empty() {
         end -= 1;
     }
     Some((start, end))
+}
+
+/// The first line from `from` on that `wanted` accepts, outside fenced code
+/// blocks. When there is none and a fence is still open at the end, the
+/// lines below that fence are searched as plain text.
+fn outside_fences(lines: &[&str], from: usize, wanted: impl Fn(&str) -> bool) -> Option<usize> {
+    let mut fence: Option<(usize, char, usize)> = None;
+    for (i, line) in lines.iter().enumerate().skip(from) {
+        if let Some((_, mark, run)) = fence {
+            if crate::agent_instructions::is_fence_close(line, mark, run) {
+                fence = None;
+            }
+        } else if let Some((mark, run)) = crate::agent_instructions::parse_fence_open(line) {
+            fence = Some((i, mark, run));
+        } else if wanted(line) {
+            return Some(i);
+        }
+    }
+    let (opened, ..) = fence?;
+    (opened + 1..lines.len()).find(|i| wanted(lines[*i]))
 }
 
 /// A Graphify MCP entry in a client's configuration.
@@ -368,13 +372,7 @@ impl Graphify {
 /// VS Code's `mcp.json`), `None` when it is missing, too large or not a
 /// JSON object.
 pub fn json_file(path: &Path) -> Option<Value> {
-    if path.is_symlink() {
-        return None;
-    }
-    let bytes = std::fs::read(path).ok()?;
-    if bytes.len() > 16 * 1024 * 1024 {
-        return None;
-    }
+    let bytes = crate::agent_files::read_no_follow_bounded(path, 16 * 1024 * 1024).ok()?;
     crate::json_edit::parse(std::str::from_utf8(&bytes).ok()?).filter(Value::is_object)
 }
 
@@ -429,7 +427,7 @@ pub fn detect_graphify(env: &Environment, folder: &Path) -> Graphify {
         }
     }
     if let Some(file) = env.codex_config()
-        && let Ok(text) = std::fs::read_to_string(&file)
+        && let Ok(text) = crate::agent_files::read_no_follow_string_bounded(&file, 4 * 1024 * 1024)
     {
         for table in crate::codex_config::tables(&text) {
             if graphify_name(&table.name) {
@@ -685,5 +683,25 @@ mod tests {
             section("## graphify\nUse it.\n<!-- other:start -->\nOther.\n"),
             "## graphify\nUse it."
         );
+    }
+
+    /// A fence that is never closed hides neither the section below it nor
+    /// the text that follows the section.
+    #[test]
+    fn an_unclosed_fence_hides_neither_the_graphify_section_nor_its_end() {
+        let lines = |text: &str| {
+            graphify_section(text)
+                .map(|(start, end)| text.split('\n').collect::<Vec<_>>()[start..end].join("\n"))
+        };
+        assert_eq!(
+            lines("# Rules\n\n```sh\nmake test\n\n## graphify\nUse it.\n\n## Style\nTabs.\n"),
+            Some("## graphify\nUse it.".into())
+        );
+        assert_eq!(
+            lines("## graphify\nUse it.\n~~~\ngraphify .\n\n## Style\nTabs.\n"),
+            Some("## graphify\nUse it.\n~~~\ngraphify .".into())
+        );
+        // An example in a closed fence is still not the section.
+        assert_eq!(lines("```md\n## graphify\n```\n\n```sh\nmake\n"), None);
     }
 }

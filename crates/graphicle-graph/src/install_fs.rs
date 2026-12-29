@@ -131,10 +131,15 @@ pub fn remove(path: &Path) -> Result<bool> {
             .map_err(crate::Error::from)?;
         return Ok(true);
     }
-    if !path.exists() {
-        return Ok(false);
-    }
-    if path.is_dir() {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+    if meta.file_type().is_symlink() {
+        // Windows removes a link to a folder as a folder.
+        fs::remove_file(path).or_else(|e| fs::remove_dir(path).map_err(|_| e))
+    } else if meta.is_dir() {
         fs::remove_dir_all(path)
     } else {
         fs::remove_file(path)
@@ -471,12 +476,17 @@ pub fn install_refs(dst: &Path, source: &Path) -> Result<()> {
         fs::create_dir_all(dst).map_err(crate::Error::from)?;
         for e in fs::read_dir(src).map_err(crate::Error::from)? {
             let e = e.map_err(crate::Error::from)?;
+            let ft = e.file_type().map_err(crate::Error::from)?;
+            if ft.is_symlink() {
+                continue;
+            }
             let out = dst.join(e.file_name());
-            if e.path().is_dir() {
+            if ft.is_dir() {
                 copy(&e.path(), &out)?;
-            } else {
+            } else if ft.is_file() {
                 fs::copy(e.path(), &out).map_err(crate::Error::from)?;
-                let mut permissions = out.metadata().map_err(crate::Error::from)?.permissions();
+                let f = crate::fsutil::open_no_follow(&out).map_err(crate::Error::from)?;
+                let mut permissions = f.metadata().map_err(crate::Error::from)?.permissions();
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
@@ -487,7 +497,7 @@ pub fn install_refs(dst: &Path, source: &Path) -> Result<()> {
                 #[cfg(not(unix))]
                 #[allow(clippy::permissions_set_readonly_false)]
                 permissions.set_readonly(false);
-                fs::set_permissions(out, permissions).map_err(crate::Error::from)?;
+                f.set_permissions(permissions).map_err(crate::Error::from)?;
             }
         }
         Ok(())
@@ -557,5 +567,31 @@ mod tests {
             name.starts_with(".references.") && name.ends_with(".tmp"),
             "{name}"
         );
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    /// The link goes and the folder it names stays.
+    #[test]
+    fn a_link_to_a_folder_is_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("folder");
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("kept.txt"), "kept").unwrap();
+        let link = dir.path().join("link");
+        // A junction needs no right that an ordinary user lacks.
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&folder)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        assert!(remove(&link).unwrap());
+        assert!(fs::symlink_metadata(&link).is_err());
+        assert!(folder.join("kept.txt").is_file());
     }
 }

@@ -10,7 +10,7 @@ use crate::{
 use axum::{
     Json, Router,
     body::{Body, to_bytes},
-    extract::{Path, State},
+    extract::{DefaultBodyLimit, Path, State},
     http::{HeaderMap, Request, StatusCode, header::HeaderValue},
     middleware::Next,
     response::{Html, IntoResponse, Response},
@@ -21,8 +21,17 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::time::Instant;
 
-const BODY_LIMIT: usize = 24 * 1024 * 1024;
+const MCP_BODY_LIMIT: usize = 24 * 1024 * 1024;
+const CONTROL_BODY_LIMIT: usize = 64 * 1024;
 const MAX_BUDGET: u64 = 1_000_000_000;
+
+pub(crate) fn command_body_limit() -> usize {
+    let doc_encoded = crate::limits::current().document_bytes.saturating_mul(4) / 3;
+    crate::limits::REQUEST_BYTES
+        .max(doc_encoded)
+        .saturating_add(1024 * 1024)
+        .min(512 * 1024 * 1024)
+}
 
 pub fn routes() -> Router<App> {
     Router::new()
@@ -62,14 +71,17 @@ pub fn routes() -> Router<App> {
         .route("/v1/openapi.json", get(|| async { Json(openapi()) }))
         .route(
             "/v1/workspaces/{workspace}/repos/{repository}/commands",
-            post(commands),
+            post(commands).layer(DefaultBodyLimit::max(command_body_limit())),
         )
         .route(
             "/v1/workspaces/{workspace}/repos/{repository}/overview",
             get(overview),
         )
         .route("/v1/workspaces/{workspace}/usage", get(usage))
-        .route("/v1/workspaces/{workspace}/budget", post(budget))
+        .route(
+            "/v1/workspaces/{workspace}/budget",
+            post(budget).layer(DefaultBodyLimit::max(CONTROL_BODY_LIMIT)),
+        )
 }
 
 #[derive(Deserialize)]
@@ -82,6 +94,36 @@ struct Command {
 fn empty() -> Value {
     json!({})
 }
+
+const WORKSPACE_SCOPED_OPERATIONS: &[&str] = &[
+    "register",
+    "workspace.members",
+    "credential.store",
+    "credential.list",
+    "credential.remove",
+    "model.configure",
+    "model.status",
+    "oauth.configure",
+    "oauth.status",
+    "oauth.disconnect",
+    "oauth.refresh",
+    "oauth.resources",
+    "worker.configure",
+    "vector.configure",
+    "graph.neo4j.configure",
+    "graph.link",
+    "graph.map",
+    "projection.status",
+    "projection.retry",
+    "deletion.verify",
+    "deletion.receipts",
+    "deletion.state",
+    "project.list",
+    "storage.prune",
+    "retention.apply",
+    "runtime.status",
+    "build.info",
+];
 
 async fn commands(
     State(app): State<App>,
@@ -99,9 +141,9 @@ async fn commands(
         return Err(Error::bad("Project and workspace are selected by the URL"));
     }
     // Workspace administration stays on its existing, separately authorized routes.
-    if body.operation == "register" {
+    if WORKSPACE_SCOPED_OPERATIONS.contains(&body.operation.as_str()) {
         return Err(Error::bad(
-            "Register projects through the workspace endpoint",
+            "Workspace operations must use workspace endpoints",
         ));
     }
     body.arguments["repository_id"] = json!(repository);
@@ -144,9 +186,13 @@ async fn commands(
 pub async fn blocking<T: Send + 'static>(
     f: impl FnOnce() -> Result<T> + Send + 'static,
 ) -> Result<T> {
-    tokio::task::spawn_blocking(f)
-        .await
-        .map_err(|_| Error::bad("Workspace request interrupted"))?
+    let hosted = crate::model::hosted_override();
+    tokio::task::spawn_blocking(move || match hosted {
+        Some(hosted) => crate::model::with_hosted_mode(hosted, f),
+        None => f(),
+    })
+    .await
+    .map_err(|_| Error::bad("Workspace request interrupted"))?
 }
 
 async fn overview(
@@ -345,7 +391,7 @@ impl Store {
         crate::metering::flush_briefly(self).ok();
         // SQLite: this process's held request counts, briefly; what a busy
         // store leaves is added below as `unrecorded_requests`.
-        if self.engine() == Engine::Sqlite {
+        if self.engine() == Engine::Sqlite && !crate::db::read_only() {
             let _ = request_tally::write(self, REPORT_WAIT, |_| Ok(((), None)));
         }
         self.authorized_read(workspace, cap, "admin", |db, p| {
@@ -544,13 +590,36 @@ fn count_request(
     ))
 }
 
+#[derive(Deserialize)]
+struct McpParamsHeader<'a> {
+    #[serde(default)]
+    name: Option<&'a str>,
+}
+
+#[derive(Deserialize)]
+struct McpHeader<'a> {
+    #[serde(default)]
+    method: Option<&'a str>,
+    #[serde(default)]
+    params: Option<McpParamsHeader<'a>>,
+}
+
+#[derive(Deserialize)]
+struct CommandHeader<'a> {
+    #[serde(default)]
+    operation: Option<&'a str>,
+}
+
 /// Commands that stay available when the request budget is used up: sign-in
 /// (`build.info`, which the web app reads to open a workspace), status,
 /// export, deletion and cancellation.
-fn exempt_operation(value: &Value, mcp: bool) -> bool {
+fn exempt_operation_bytes(bytes: &[u8], mcp: bool) -> bool {
     if mcp {
+        let Ok(header) = serde_json::from_slice::<McpHeader>(bytes) else {
+            return false;
+        };
         return matches!(
-            value["method"].as_str(),
+            header.method,
             Some(
                 "initialize"
                     | "ping"
@@ -559,14 +628,17 @@ fn exempt_operation(value: &Value, mcp: bool) -> bool {
                     | "resources/templates/list"
                     | "notifications/initialized"
             )
-        ) || (value["method"] == "tools/call"
+        ) || (header.method == Some("tools/call")
             && matches!(
-                value["params"]["name"].as_str(),
+                header.params.as_ref().and_then(|p| p.name),
                 Some("repository_status" | "list_projects")
             ));
     }
+    let Ok(header) = serde_json::from_slice::<CommandHeader>(bytes) else {
+        return false;
+    };
     matches!(
-        value["operation"].as_str(),
+        header.operation,
         Some(
             "build.info"
                 | "status"
@@ -599,7 +671,7 @@ pub async fn meter(State(app): State<App>, request: Request<Body>, next: Next) -
         ["mcp", workspace, _] | ["mcp", workspace] => ((*workspace).to_owned(), true),
         _ => return next.run(request).await,
     };
-    // Control and navigation must remain usable when a data-plane budget is exhausted.
+    // Control, export, deletion, and navigation must remain usable when a data-plane budget is exhausted.
     if (!mcp && parts.len() == 3)
         || (!mcp
             && parts.len() == 4
@@ -618,6 +690,10 @@ pub async fn meter(State(app): State<App>, request: Request<Body>, next: Next) -
             && parts
                 .get(3)
                 .is_some_and(|v| matches!(*v, "billing" | "credentials" | "usage")))
+        || (!mcp
+            && parts.len() == 6
+            && parts[3] == "memory-namespaces"
+            && matches!(parts[5], "export" | "delete"))
     {
         return next.run(request).await;
     }
@@ -625,22 +701,47 @@ pub async fn meter(State(app): State<App>, request: Request<Body>, next: Next) -
         Ok(cap) => cap.to_owned(),
         Err(error) => return error.into_response(),
     };
+    let read_only = crate::db::read_only();
+    let inspect_operation =
+        !read_only && (mcp || matches!(parts.last(), Some(&"command" | &"commands")));
+    if read_only || inspect_operation {
+        // Authenticate before buffering up to 24 MiB or running operation checks.
+        let store = app.worker.store.clone();
+        let w = workspace.clone();
+        let c = cap.clone();
+        let auth = blocking(move || {
+            if c.len() > 512 {
+                return Err(Error::denied());
+            }
+            store.authorized_read(&w, &c, "read", |_, _| Ok(()))
+        })
+        .await;
+        if let Err(error) = auth {
+            return error.into_response();
+        }
+        if read_only {
+            return next.run(request).await;
+        }
+    }
     let mut request = request;
-    if mcp || matches!(parts.last(), Some(&"command" | &"commands")) {
+    if inspect_operation {
+        let limit = if mcp {
+            MCP_BODY_LIMIT
+        } else {
+            command_body_limit()
+        };
         let (head, body) = request.into_parts();
-        let bytes = match to_bytes(body, BODY_LIMIT).await {
+        let bytes = match to_bytes(body, limit).await {
             Ok(bytes) => bytes,
             Err(_) => {
                 return (
                     StatusCode::PAYLOAD_TOO_LARGE,
-                    Json(json!({"error":"Request body exceeds 24 MiB"})),
+                    Json(json!({"error":format!("Request body exceeds {}", crate::limits::size(limit))})),
                 )
                     .into_response();
             }
         };
-        let exempt = serde_json::from_slice::<Value>(&bytes)
-            .ok()
-            .is_some_and(|v| exempt_operation(&v, mcp));
+        let exempt = exempt_operation_bytes(&bytes, mcp);
         request = Request::from_parts(head, Body::from(bytes));
         if exempt {
             return next.run(request).await;

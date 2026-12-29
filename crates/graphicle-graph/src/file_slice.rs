@@ -2,10 +2,11 @@
 // Upstream: graphify/file_slice.py
 //! Contiguous character slices whose provenance remains the original source file.
 use crate::{Result, cache::Stat, detect, fsutil, io_compat};
+use lru::LruCache;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    num::NonZeroUsize,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock},
 };
@@ -165,10 +166,23 @@ pub fn slice_boundaries(text: &str, max_chars: i64) -> Result<Vec<(i64, i64)>> {
     }
     Ok(bounds)
 }
-#[derive(Default)]
+const CONVERTED_TEXT_CACHE_MAX_BYTES: usize = 32 << 20;
+
 pub struct SourceTextCache {
-    converted: HashMap<(String, u64, i64), Arc<str>>,
+    converted: LruCache<(String, u64, i64), Arc<str>>,
+    converted_bytes: usize,
     pub pdf_extractions: usize,
+}
+impl Default for SourceTextCache {
+    fn default() -> Self {
+        Self {
+            converted: LruCache::new(
+                NonZeroUsize::new(CONVERTED_TEXT_CACHE_MAX).expect("non-zero cache capacity"),
+            ),
+            converted_bytes: 0,
+            pdf_extractions: 0,
+        }
+    }
 }
 impl SourceTextCache {
     pub fn unit_source_text(&mut self, path: &Path) -> Result<Arc<str>> {
@@ -178,6 +192,16 @@ impl SourceTextCache {
             return Ok(crate::extractors::base::read_source_text(path, false)
                 .map(Arc::from)
                 .map_err(|e| io_compat::read_error(&e, path))?);
+        }
+        if !fsutil::may_follow(path) || !std::fs::metadata(path).is_ok_and(|meta| meta.is_file()) {
+            return Err(io_compat::read_error(
+                &std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "refused non-regular or remote file",
+                ),
+                path,
+            )
+            .into());
         }
         let key = Stat::read(path)
             .ok()
@@ -189,11 +213,21 @@ impl SourceTextCache {
         }
         self.pdf_extractions += 1;
         let text: Arc<str> = Arc::from(pdf_text(path));
-        if let Some(key) = key {
-            if self.converted.len() >= CONVERTED_TEXT_CACHE_MAX {
-                self.converted.clear();
+        if let Some(key) = key
+            && text.len() <= CONVERTED_TEXT_CACHE_MAX_BYTES
+        {
+            while self.converted.len() >= CONVERTED_TEXT_CACHE_MAX
+                || self.converted_bytes.saturating_add(text.len()) > CONVERTED_TEXT_CACHE_MAX_BYTES
+            {
+                let Some((_, evicted)) = self.converted.pop_lru() else {
+                    break;
+                };
+                self.converted_bytes = self.converted_bytes.saturating_sub(evicted.len());
             }
-            self.converted.insert(key, text.clone());
+            self.converted_bytes = self.converted_bytes.saturating_add(text.len());
+            if let Some(prev) = self.converted.put(key, text.clone()) {
+                self.converted_bytes = self.converted_bytes.saturating_sub(prev.len());
+            }
         }
         Ok(text)
     }

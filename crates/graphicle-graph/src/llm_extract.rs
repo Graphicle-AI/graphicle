@@ -15,6 +15,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     path::{Path, PathBuf},
     sync::{
+        Arc,
         atomic::{AtomicUsize, Ordering},
         mpsc,
     },
@@ -102,6 +103,7 @@ impl Runtime {
         if chunk.is_empty() {
             return Err(Error::value("Cannot retry an empty chunk"));
         }
+        let max_depth = max_depth.clamp(0, 8);
         let split_slice = || -> Option<(Vec<Unit>, Vec<Unit>)> {
             if chunk.len() != 1 || depth >= max_depth {
                 return None;
@@ -277,9 +279,10 @@ impl Runtime {
         );
         let max_depth = o
             .max_retry_depth
-            .unwrap_or_else(|| cfg::max_retry_depth(&self.config.env, 3));
+            .unwrap_or_else(|| cfg::max_retry_depth(&self.config.env, 3))
+            .clamp(0, 8);
         let mut merged = json!({"nodes":[],"edges":[],"hyperedges":[],"input_tokens":0,"output_tokens":0,"failed_chunks":0});
-        let mut results = BTreeMap::new();
+        let mut results: BTreeMap<usize, Arc<Value>> = BTreeMap::new();
         // Graphify 0.9.96 (#3616): the chunks that raised before returning a
         // response, so reconcile does not call their files model omissions.
         let mut failed = BTreeSet::new();
@@ -330,7 +333,7 @@ impl Runtime {
                 .map(|(p, _)| p)
                 .collect()
         };
-        let mut held: BTreeMap<PathBuf, Vec<(usize, Value)>> = BTreeMap::new();
+        let mut held: BTreeMap<PathBuf, Vec<(usize, Arc<Value>)>> = BTreeMap::new();
         let run = |index: usize| {
             let mut d = Diagnostics::default();
             let start = Instant::now();
@@ -347,8 +350,9 @@ impl Runtime {
             d.stderr.append(&mut logs.stderr);
             match result {
                 Ok(result) => {
+                    let shared = Arc::new(result);
                     if workers == 1 {
-                        parse::merge_into(&mut merged, &result)
+                        parse::merge_into(&mut merged, &shared)
                     }
                     if cfg::get(&self.config.env, "GRAPHICLE_NO_INCREMENTAL_CACHE").is_empty() {
                         let chunk = &chunks[index];
@@ -358,7 +362,7 @@ impl Runtime {
                             .cloned()
                             .collect();
                         if !whole.is_empty() {
-                            checkpoint(&result, &whole, o, cache, d)
+                            checkpoint(&shared, &whole, o, cache, d)
                         }
                         let mut parents: Vec<PathBuf> = Vec::new();
                         for unit in chunk.iter().filter(|u| matches!(u, Unit::Slice(_))) {
@@ -373,7 +377,7 @@ impl Runtime {
                         for parent in parents {
                             held.entry(parent.clone())
                                 .or_default()
-                                .push((index, result.clone()));
+                                .push((index, Arc::clone(&shared)));
                             if slices_left.get(&parent) == Some(&0) {
                                 let mut parts = held.remove(&parent).unwrap_or_default();
                                 // Incomplete coverage stays unsaved (#5106).
@@ -392,7 +396,8 @@ impl Runtime {
                                             .collect(),
                                     );
                                 }
-                                let refs: Vec<&Value> = parts.iter().map(|(_, r)| r).collect();
+                                let refs: Vec<&Value> =
+                                    parts.iter().map(|(_, r)| r.as_ref()).collect();
                                 combined["_partial_files"] =
                                     json!(parse::merged_partial_files(&refs));
                                 checkpoint(&combined, &[Unit::Path(parent)], o, cache, d)
@@ -402,10 +407,10 @@ impl Runtime {
                     on_done(Progress {
                         index,
                         total,
-                        result: result.clone(),
+                        result: (*shared).clone(),
                     });
                     if workers > 1 {
-                        results.insert(index, result);
+                        results.insert(index, shared);
                     }
                 }
                 Err(e) => {
@@ -569,20 +574,36 @@ pub fn reconcile_failed(
         .flatten()
         .map(|u| unit_path(u).to_owned())
         .collect();
+    let share_home = crate::fsutil::share_home(root);
+    let home = crate::stored_paths::Home::of(root);
+    let safe_resolved = |sf: &str| -> Option<PathBuf> {
+        let p = Path::new(sf);
+        let joined = if p.is_absolute() {
+            p.to_owned()
+        } else {
+            root.join(p)
+        };
+        if !home.admits(&joined)
+            || crate::fsutil::leaves_share(share_home.as_deref(), &joined)
+            || !crate::fsutil::may_follow(&joined)
+        {
+            return None;
+        }
+        llm::try_resolved_against_root(sf, root).ok()
+    };
     let resolved: HashSet<PathBuf> = dispatched
         .iter()
-        .map(|p| llm::resolved_against_root(&p.to_string_lossy(), root))
+        .filter_map(|p| safe_resolved(&p.to_string_lossy()))
         .collect();
-    let home = crate::stored_paths::Home::of(root);
     let out_of_scope = |n: &Value| {
         n["source_file"]
             .as_str()
             .filter(|s| !s.is_empty())
             .is_some_and(|sf| {
-                let p = llm::resolved_against_root(sf, root);
                 // A file on another machine was not dispatched either; it is
                 // not looked at to find out (GHSA-g6c9-j4vm-mwq4).
-                !home.admits(&p) || (home.is_file(&p) && !resolved.contains(&p))
+                !home.admits(Path::new(sf))
+                    || safe_resolved(sf).is_some_and(|p| home.is_file(&p) && !resolved.contains(&p))
             })
     };
     let mut ids = BTreeSet::new();
@@ -684,7 +705,7 @@ pub fn reconcile_failed(
         .into_iter()
         .flatten()
         .filter_map(|n| n["source_file"].as_str().filter(|s| !s.is_empty()))
-        .map(|sf| llm::resolved_against_root(sf, root))
+        .filter_map(safe_resolved)
         .collect();
     let uncovered: Vec<_> = dispatched
         .iter()

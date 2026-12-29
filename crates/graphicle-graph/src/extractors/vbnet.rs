@@ -945,7 +945,9 @@ impl VbCallIndex {
         let mut cs_methods: HashMap<String, Vec<(String, String, String)>> = HashMap::new();
         let mut data_members: HashMap<String, HashSet<String>> = HashMap::new();
         let mut bases: HashMap<String, std::collections::BTreeSet<TypeRef>> = HashMap::new();
-        let word = regex::Regex::new(r"^\w+").unwrap();
+        static WORD_START_RE: std::sync::LazyLock<regex::Regex> =
+            std::sync::LazyLock::new(|| regex::Regex::new(r"^\w+").unwrap());
+        let word = &*WORD_START_RE;
         for edge in edges {
             let relation = at(edge, "relation").as_str().unwrap_or("");
             let source = at(edge, "source").as_str().unwrap_or("");

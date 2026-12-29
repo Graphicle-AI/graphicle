@@ -58,9 +58,6 @@ const READ_OUTPUT_LIMIT: usize = 16_000;
 const FALLBACK_HALF: (u32, u32) = (160, 40);
 /// The pack's budget of `--explain` unless given.
 pub const EXPLAIN_BUDGET: usize = 32_000;
-/// The input tokens of one image in a worst case (Muse Spark counts about
-/// 1,300 to 1,500 for a 1280-pixel image).
-const IMAGE_TOKENS: u64 = 1_600;
 /// Files larger than this are not searched (bundles, data).
 const MAX_SCAN_BYTES: usize = 4 << 20;
 /// Places of one text in one file read at most.
@@ -194,7 +191,14 @@ pub fn image_info(b: &[u8]) -> Option<ImageInfo> {
         } else {
             return None;
         };
-    (width > 0 && height > 0).then_some(ImageInfo {
+    const MAX_IMAGE_DIM: u32 = 32_768;
+    const MAX_IMAGE_PIXELS: u64 = 100_000_000;
+    let valid_dims = width > 0
+        && height > 0
+        && width <= MAX_IMAGE_DIM
+        && height <= MAX_IMAGE_DIM
+        && u64::from(width) * u64::from(height) <= MAX_IMAGE_PIXELS;
+    valid_dims.then_some(ImageInfo {
         mime,
         width,
         height,
@@ -212,8 +216,36 @@ pub fn data_url(image: &ImageInfo, bytes: &[u8]) -> String {
 }
 
 fn read_image(path: &Path) -> Result<Vec<u8>> {
-    let file = std::fs::File::open(path)
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(not(unix))]
+    if std::fs::symlink_metadata(path)
+        .map_err(|e| Error::bad(format!("Cannot read {}: {e}", path.display())))?
+        .file_type()
+        .is_symlink()
+    {
+        return Err(Error::bad(format!(
+            "Screenshot cannot be a symlink: {}",
+            path.display()
+        )));
+    }
+    let file = opts
+        .open(path)
         .map_err(|e| Error::bad(format!("Cannot read {}: {e}", path.display())))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| Error::bad(format!("Cannot inspect {}: {e}", path.display())))?;
+    if !meta.is_file() {
+        return Err(Error::bad(format!(
+            "Screenshot is not a regular file: {}",
+            path.display()
+        )));
+    }
     let mut bytes = Vec::new();
     file.take(MAX_IMAGE_BYTES + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > MAX_IMAGE_BYTES {
@@ -274,8 +306,14 @@ impl Bounds {
         Bounds {
             x1: point.0.saturating_sub(FALLBACK_HALF.0),
             y1: point.1.saturating_sub(FALLBACK_HALF.1),
-            x2: (point.0 + FALLBACK_HALF.0).min(image.width - 1),
-            y2: (point.1 + FALLBACK_HALF.1).min(image.height - 1),
+            x2: point
+                .0
+                .saturating_add(FALLBACK_HALF.0)
+                .min(image.width.saturating_sub(1)),
+            y2: point
+                .1
+                .saturating_add(FALLBACK_HALF.1)
+                .min(image.height.saturating_sub(1)),
             from: "around the point".into(),
             model: None,
             confidence: None,
@@ -404,7 +442,11 @@ pub fn parse_segments(text: &str) -> Vec<Segment> {
             match (kind, object) {
                 ("box", Some(id)) => {
                     let f = fields(body, &["x1", "y1", "x2", "y2", "w", "h", "c"]);
-                    let number = |key: &str| f.get(key).and_then(|v| v.parse::<f64>().ok());
+                    let number = |key: &str| {
+                        f.get(key)
+                            .and_then(|v| v.parse::<f64>().ok())
+                            .filter(|n| n.is_finite())
+                    };
                     if let (Some(x1), Some(y1), Some(x2), Some(y2)) =
                         (number("x1"), number("y1"), number("x2"), number("y2"))
                     {
@@ -484,11 +526,11 @@ pub fn choose(segments: &[Segment], point: (u32, u32), image: &ImageInfo) -> Opt
     let scaled = |s: &Segment| {
         let sx = s
             .width
-            .filter(|w| *w > 0.0)
+            .filter(|w| w.is_finite() && *w > 0.0)
             .map_or(1.0, |w| f64::from(image.width) / w);
         let sy = s
             .height
-            .filter(|h| *h > 0.0)
+            .filter(|h| h.is_finite() && *h > 0.0)
             .map_or(1.0, |h| f64::from(image.height) / h);
         (s.x1 * sx, s.y1 * sy, s.x2 * sx, s.y2 * sy)
     };
@@ -499,7 +541,15 @@ pub fn choose(segments: &[Segment], point: (u32, u32), image: &ImageInfo) -> Opt
             let holds =
                 x1.min(x2) <= px && px <= x1.max(x2) && y1.min(y2) <= py && py <= y1.max(y2);
             let area = (x2 - x1).abs() * (y2 - y1).abs();
-            (holds, s.confidence.unwrap_or(0.0), -area)
+            (
+                holds,
+                s.confidence.filter(|c| c.is_finite()).unwrap_or(0.0),
+                if area.is_finite() {
+                    -area
+                } else {
+                    f64::NEG_INFINITY
+                },
+            )
         };
         let (ha, ca, aa) = key(a);
         let (hb, cb, ab) = key(b);
@@ -677,8 +727,29 @@ pub fn normalize(text: &str) -> String {
 
 /// A file's text as the search reads it: lower case, `&&` out and "…" as
 /// "...", with its lines kept.
-fn fold_text(text: &str) -> String {
-    text.replace("&&", "").replace('…', "...").to_lowercase()
+fn fold_text(text: &str) -> std::borrow::Cow<'_, str> {
+    let has_amp = text.contains("&&");
+    let has_ellipsis = text.contains('…');
+    if !has_amp
+        && !has_ellipsis
+        && !text
+            .bytes()
+            .any(|b| b.is_ascii_uppercase() || !b.is_ascii())
+    {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    if !has_amp && !has_ellipsis && text.is_ascii() {
+        return std::borrow::Cow::Owned(text.to_ascii_lowercase());
+    }
+    let mut folded = if has_amp {
+        std::borrow::Cow::Owned(text.replace("&&", ""))
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    };
+    if has_ellipsis {
+        folded = std::borrow::Cow::Owned(folded.replace('…', "..."));
+    }
+    std::borrow::Cow::Owned(folded.to_lowercase())
 }
 
 struct Needle {
@@ -1451,6 +1522,61 @@ impl Lookup {
         }
     }
 
+    pub(crate) fn symbols_batched<'s>(
+        &mut self,
+        symbols: impl Iterator<Item = (&'s str, &'s str, usize)>,
+        mut batch_fetch: impl FnMut(&[&str]) -> Result<std::collections::HashMap<String, String>>,
+    ) -> Result<()> {
+        let wanted: Vec<(usize, String)> = self
+            .needles
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| {
+                n.role == Role::Name
+                    && n.text
+                        .chars()
+                        .all(|c| c.is_alphanumeric() || c == '_' || c == '$')
+            })
+            .map(|(i, n)| (i, n.text.clone()))
+            .collect();
+        if wanted.is_empty() {
+            return Ok(());
+        }
+        let mut found: Vec<(usize, String, usize)> = Vec::new();
+        for (name, path, line) in symbols {
+            let bare = name.trim_start_matches('.').trim_end_matches("()");
+            for (index, text) in &wanted {
+                if bare == text && found.len() < 50 {
+                    found.push((*index, path.to_string(), line));
+                }
+            }
+        }
+        if found.is_empty() {
+            return Ok(());
+        }
+        let mut unique_paths: Vec<&str> = Vec::new();
+        let mut seen: HashSet<&str> = HashSet::new();
+        for (_, path, _) in &found {
+            if seen.insert(path.as_str()) {
+                unique_paths.push(path.as_str());
+            }
+        }
+        let texts = batch_fetch(&unique_paths)?;
+        for (index, path, line) in found {
+            let lines_text = texts.get(&path).map(String::as_str).unwrap_or("");
+            let lines: Vec<&str> = lines_text.lines().collect();
+            let hit = Hit {
+                line,
+                grade: 0.9 * path_factor(&path),
+                how: "a symbol of the code graph with this name",
+                snippet: snippet(&lines, line.saturating_sub(1)),
+                key: None,
+            };
+            self.keep(&path, index, hit);
+        }
+        Ok(())
+    }
+
     /// The files found, best first: each file's score adds up the best grade
     /// of each text times its weight (the element's own text 1, a label
     /// near it 0.35, a name 0.4); its line is the best place of the
@@ -1583,63 +1709,116 @@ pub fn search(run: &Run<'_>, query: &Query, top: usize) -> Result<Found> {
             });
     }
     let mut lookup = Lookup::new(query);
-    run.store.authorized_read(workspace, token, "read", |db, p| {
-        crate::store::repo(db, p, id)?;
-        let mut paths = HashSet::new();
-        let mut statement = db.prepare(
-            "SELECT h.path,o.content FROM repo_heads h JOIN repo_objects o ON o.repository_id=h.repository_id AND o.sha256=h.sha256 WHERE h.repository_id=?1",
-        )?;
-        let mut rows = statement.query([id])?;
-        while let Some(row) = rows.next()? {
-            let path: String = row.get(0)?;
-            if let Ok(text) = row.get::<_, String>(1) {
-                lookup.scan(&path, &text);
-            }
-            paths.insert(path);
-        }
-        let mut one = db.prepare(
-            "SELECT o.content FROM repo_heads h JOIN repo_objects o ON o.repository_id=h.repository_id AND o.sha256=h.sha256 WHERE h.repository_id=?1 AND h.path=?2",
-        )?;
-        let mut fetch = |path: &str| {
-            one.query_row(crate::params![id, path], |row| row.get::<_, String>(0))
-                .ok()
-        };
-        lookup.follow_keys(&mut fetch);
-        let keys = lookup.locale_keys(&mut fetch);
-        if !keys.is_empty() {
-            let mut again = db.prepare(
-                "SELECT h.path,o.content FROM repo_heads h JOIN repo_objects o ON o.repository_id=h.repository_id AND o.sha256=h.sha256 WHERE h.repository_id=?1",
-            )?;
-            let mut rows = again.query([id])?;
+    run.store
+        .authorized_read(workspace, token, "read", |db, p| {
+            crate::store::repo(db, p, id)?;
+            let mut paths = HashSet::new();
+            let mut heads: Vec<(String, String)> = Vec::new();
+            let mut statement =
+                db.prepare("SELECT path,sha256 FROM repo_heads WHERE repository_id=?1")?;
+            let mut rows = statement.query([id])?;
             while let Some(row) = rows.next()? {
                 let path: String = row.get(0)?;
-                if let Ok(text) = row.get::<_, String>(1) {
-                    lookup.key_uses(&path, &text, &keys);
+                let sha: String = row.get(1)?;
+                paths.insert(path.clone());
+                heads.push((path, sha));
+            }
+            drop(rows);
+            drop(statement);
+            const BLOB_BATCH: usize = 256;
+            for chunk in heads.chunks(BLOB_BATCH) {
+                let shas: Vec<&str> = chunk.iter().map(|(_, sha)| sha.as_str()).collect();
+                let blobs = crate::store::blobs_batch(db, id, &shas)?;
+                for (path, sha) in chunk {
+                    if let Some(text) = blobs.get(sha.as_str()) {
+                        lookup.scan(path, text);
+                    }
                 }
             }
-        }
-        let episode = crate::graph_projection::current_episode(db, id)?;
-        let graph = crate::query_file::open(db, id, &episode);
-        if let Some(file) = &graph {
-            let symbols = (0..file.symbol_count()).filter_map(|position| {
-                let (_, name, path, line) = file.symbol(position).ok()?;
-                Some((name, path, line?))
-            });
-            lookup.symbols(symbols, &mut fetch);
-        }
-        let mut candidates = lookup.ranked();
-        candidates.truncate(top);
-        if let Some(file) = &graph {
-            enrich(&mut candidates, file);
-        }
-        Ok(Found {
-            candidates,
-            files: lookup.scanned,
-            graph: graph.is_some(),
-            paths,
-            seconds: round3(started.elapsed().as_secs_f64()),
+            let head_shas: std::collections::HashMap<&str, &str> = heads
+                .iter()
+                .map(|(path, sha)| (path.as_str(), sha.as_str()))
+                .collect();
+            let mut key_shas: Vec<&str> = Vec::new();
+            for (path, best) in &lookup.files {
+                if let Some(folder) = path.strip_suffix("package.nls.json")
+                    && best.iter().flatten().any(|hit| hit.key.is_some())
+                {
+                    let manifest = format!("{folder}package.json");
+                    if let Some(&sha) = head_shas.get(manifest.as_str()) {
+                        key_shas.push(sha);
+                    }
+                }
+                if locale_json(path)
+                    && best.iter().any(Option::is_some)
+                    && let Some(&sha) = head_shas.get(path.as_str())
+                {
+                    key_shas.push(sha);
+                }
+            }
+            key_shas.sort_unstable();
+            key_shas.dedup();
+            let key_blobs = crate::store::blobs_batch(db, id, &key_shas)?;
+            let mut fetch = |path: &str| {
+                head_shas
+                    .get(path)
+                    .and_then(|sha| key_blobs.get(*sha))
+                    .cloned()
+            };
+            lookup.follow_keys(&mut fetch);
+            let keys = lookup.locale_keys(&mut fetch);
+            if !keys.is_empty() {
+                let non_json: Vec<&(String, String)> = heads
+                    .iter()
+                    .filter(|(path, _)| !path.to_ascii_lowercase().ends_with(".json"))
+                    .collect();
+                for chunk in non_json.chunks(BLOB_BATCH) {
+                    let shas: Vec<&str> = chunk.iter().map(|(_, sha)| sha.as_str()).collect();
+                    let blobs = crate::store::blobs_batch(db, id, &shas)?;
+                    for (path, sha) in chunk {
+                        if let Some(text) = blobs.get(sha.as_str()) {
+                            lookup.key_uses(path, text, &keys);
+                        }
+                    }
+                }
+            }
+            let episode = crate::graph_projection::current_episode(db, id)?;
+            let graph = crate::query_file::open(db, id, &episode);
+            if let Some(file) = &graph {
+                let symbols = (0..file.symbol_count()).filter_map(|position| {
+                    let (_, name, path, line) = file.symbol(position).ok()?;
+                    Some((name, path, line?))
+                });
+                lookup.symbols_batched(symbols, |req_paths| {
+                    let mut shas: Vec<&str> = req_paths
+                        .iter()
+                        .filter_map(|path| head_shas.get(path).copied())
+                        .collect();
+                    shas.sort_unstable();
+                    shas.dedup();
+                    let blobs = crate::store::blobs_batch(db, id, &shas)?;
+                    let mut by_path = std::collections::HashMap::with_capacity(req_paths.len());
+                    for &path in req_paths {
+                        if let Some(text) = head_shas.get(path).and_then(|sha| blobs.get(*sha)) {
+                            by_path.insert(path.to_string(), text.clone());
+                        }
+                    }
+                    Ok(by_path)
+                })?;
+            }
+            let mut candidates = lookup.ranked();
+            candidates.truncate(top);
+            if let Some(file) = &graph {
+                enrich(&mut candidates, file);
+            }
+            Ok(Found {
+                candidates,
+                files: lookup.scanned,
+                graph: graph.is_some(),
+                paths,
+                seconds: round3(started.elapsed().as_secs_f64()),
+            })
         })
-    })
 }
 
 // ---------------------------------------------------------------- calls
@@ -1682,7 +1861,10 @@ fn log(
 
 /// The segmentation profile: `asked`, else a configured profile whose model
 /// is `sam-*`, else SAM 3.1 at the reading profile's address when that is
-/// the Meta Model API (no price: its cost is logged as unknown), else none.
+/// the Meta Model API, else none. That last one keeps the reading profile's
+/// caps and its price, by which the caps count the call's worst case; the
+/// price is not SAM's, so the call's cost is logged as unknown
+/// ([`logged_profile`]).
 fn sam_profile(
     run: &Run<'_>,
     reader: &model::Profile,
@@ -1708,14 +1890,27 @@ fn sam_profile(
     if model::meta_api(reader) {
         let mut profile = reader.clone();
         profile.model = SAM_MODEL.into();
-        profile.price = None;
         profile.reasoning_effort = None;
         profile.prompt_cache = None;
-        profile.max_cost_per_call = None;
-        profile.max_cost_per_day = None;
         return Ok(Some((SAM_MODEL.to_string(), profile)));
     }
     Ok(None)
+}
+
+/// The segmentation profile a call is logged with: `profile`, without its
+/// price when no configured profile gave it ([`sam_profile`]).
+fn logged_profile(run: &Run<'_>, name: &str, profile: &model::Profile) -> Result<model::Profile> {
+    let configuration =
+        crate::settings::configuration(run.store, &run.session.workspace, run.config)?;
+    let mut logged = profile.clone();
+    if configuration
+        .models
+        .get(name)
+        .is_none_or(|own| own.model != profile.model)
+    {
+        logged.price = None;
+    }
+    Ok(logged)
 }
 
 /// Segment the point with SAM: its box (none when nothing matched), the
@@ -1731,7 +1926,15 @@ async fn segment(
     data_url: &str,
     meta: &Value,
 ) -> Result<(Option<Bounds>, Value, Option<String>)> {
-    let held = crate::spend::reserve(&run.store.directory, name, profile, 0, chrono::Utc::now())?;
+    let logged = logged_profile(run, name, profile)?;
+    let held = crate::spend::reserve_with_images(
+        &run.store.directory,
+        name,
+        profile,
+        crate::computer::image_tokens(data_url),
+        1,
+        chrono::Utc::now(),
+    )?;
     let body = sam_body(&profile.model, &sam_prompt(point, image), data_url);
     let start = Instant::now();
     let result = match model::post_json(profile, "responses", &body, SAM_TIMEOUT).await {
@@ -1755,7 +1958,7 @@ async fn segment(
         ))),
         Err(error) => Err(error),
     };
-    let entry = log(run, name, profile, meta, &result, &held, 1, "segment");
+    let entry = log(run, name, &logged, meta, &result, &held, 1, "segment");
     match result {
         Ok(done) => {
             let segments = parse_segments(&done.text);
@@ -1782,7 +1985,7 @@ async fn read_element(
 ) -> Result<(Reading, Value)> {
     let schema = read_schema();
     let estimate = ((READ_INSTRUCTIONS.len() + prompt.len() + schema.to_string().len()) / 3) as u64
-        + IMAGE_TOKENS;
+        + crate::computer::image_tokens(data_url);
     let held = crate::spend::reserve(
         &run.store.directory,
         name,
@@ -2040,7 +2243,7 @@ pub async fn pixel(run: Run<'_>, args: Args) -> Result<()> {
     report["notes"] = json!(notes);
     report["seconds"] = json!(round3(started.elapsed().as_secs_f64()));
     if human {
-        print!("{}", markdown(&report));
+        print!("{}", crate::fix::printable(&markdown(&report)));
     } else {
         crate::printing::json(&report.to_string())?;
     }
@@ -2606,5 +2809,94 @@ mod tests {
         assert!(text.contains("1. a.ts:5 (score 1.1)"));
         assert!(text.contains("Box: 0,0 to 9,9 (sam-3.1, confidence 0.90)"));
         assert!(text.contains("muse-spark-1.3 (read) 1500 in, 200 out"));
+    }
+
+    #[test]
+    fn bounds_around_and_sam_profile_preserve_safety_and_caps() {
+        let img = ImageInfo {
+            mime: "image/png",
+            width: 100,
+            height: 80,
+        };
+        let b = Bounds::around((u32::MAX, u32::MAX), &img);
+        assert_eq!((b.x2, b.y2), (99, 79));
+
+        assert_eq!(image_info(&png(40_000, 100)), None);
+        assert!(parse_segments("<0f>1<|box;x1=NaN;y1=0;x2=10;y2=10|>").is_empty());
+        assert!(parse_segments("<0f>1<|box;x1=0;y1=0;x2=inf;y2=10|>").is_empty());
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(dir.path()).unwrap();
+        let session = crate::local::session(&store, true).unwrap();
+        let config = model::Config::default();
+        let run = Run {
+            store: &store,
+            session: &session,
+            config: &config,
+            project: "p".into(),
+            folder: None,
+            model: None,
+            budget: None,
+            layout: None,
+            prefix_share: None,
+            json: true,
+        };
+        let reader: model::Profile = serde_json::from_value(json!({
+            "protocol": "responses",
+            "base_url": "https://api.meta.ai/v1",
+            "model": "muse-spark-1.3",
+            "max_cost_per_call": 0.05,
+            "max_cost_per_day": 0.25,
+            "price": {"input": 1.0, "output": 2.0, "per_image": 0.02}
+        }))
+        .unwrap();
+        let (_, sam) = sam_profile(&run, &reader, None).unwrap().unwrap();
+        assert_eq!(sam.model, SAM_MODEL);
+        assert_eq!(sam.max_cost_per_call, Some(0.05));
+        assert_eq!(sam.max_cost_per_day, Some(0.25));
+        assert_eq!(sam.price.as_ref().and_then(|p| p.per_image), Some(0.02));
+
+        // The reading model's price is not SAM's: the caps count the call's
+        // worst case by it, the log gives no cost.
+        let held = crate::spend::reserve_with_images(
+            &store.directory,
+            SAM_MODEL,
+            &sam,
+            100,
+            1,
+            chrono::Utc::now(),
+        )
+        .unwrap();
+        let logged = logged_profile(&run, SAM_MODEL, &sam).unwrap();
+        assert!(logged.price.is_none());
+        let done = Ok(model::Completion {
+            text: String::new(),
+            input_tokens: Some(100),
+            output_tokens: Some(10),
+            cached_tokens: None,
+            reasoning_tokens: None,
+            elapsed_ms: 1,
+            model: SAM_MODEL.into(),
+        });
+        let entry = log(
+            &run,
+            SAM_MODEL,
+            &logged,
+            &json!({}),
+            &done,
+            &held,
+            1,
+            "segment",
+        );
+        assert!(entry["cost_usd"].is_null(), "{entry}");
+        assert!(entry["worst_cost_usd"].as_f64().unwrap() >= 0.02, "{entry}");
+        // A configured profile's price is its own.
+        let mut config = model::Config::default();
+        config.models.insert("own".into(), sam.clone());
+        let run = Run {
+            config: &config,
+            ..run
+        };
+        assert!(logged_profile(&run, "own", &sam).unwrap().price.is_some());
     }
 }

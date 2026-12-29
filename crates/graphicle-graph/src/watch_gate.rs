@@ -136,17 +136,23 @@ fn digest(value: &impl Serialize) -> String {
 /// A file's MD5, as the manifest records it, or a marker when it cannot be
 /// read (a file that cannot be read is never proven unchanged).
 fn content(path: &Path) -> String {
-    match std::fs::metadata(detect_manifest::os_path(path)) {
-        Ok(meta) if meta.is_file() => {
-            let hash = detect_manifest::md5_file(path);
-            if hash.is_empty() {
-                "unreadable".into()
-            } else {
-                hash
+    match crate::fsutil::open_local(path) {
+        Ok(mut f) => match f.metadata() {
+            Ok(m) if m.is_file() => {
+                let hash = detect_manifest::md5_reader(&mut f);
+                if hash.is_empty() {
+                    "unreadable".into()
+                } else {
+                    hash
+                }
             }
+            Ok(_) => "not a file".into(),
+            Err(_) => "unreadable".into(),
+        },
+        Err(e) if crate::fsutil::is_refusal(&e) || e.kind() == std::io::ErrorKind::NotFound => {
+            "absent".into()
         }
-        Ok(_) => "not a file".into(),
-        Err(_) => "absent".into(),
+        Err(_) => "unreadable".into(),
     }
 }
 
@@ -162,7 +168,10 @@ pub struct FileStat {
 }
 impl FileStat {
     pub fn of(path: &Path) -> Option<FileStat> {
-        let meta = std::fs::metadata(path).ok()?;
+        if crate::fsutil::is_link(path) {
+            return None;
+        }
+        let meta = crate::fsutil::local_metadata(path).ok()?;
         let ns = |time: std::io::Result<std::time::SystemTime>| {
             time.ok()
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
@@ -240,11 +249,11 @@ impl State {
 /// cache, and any one that names `workspaces` counts. A link to another
 /// machine is not followed: resolution does not follow it either.
 pub(crate) fn workspace_above(watch_root: &Path) -> bool {
-    use crate::fsutil::{may_follow, read_local};
+    use crate::fsutil::{local_metadata, may_follow, read_local};
     watch_root.ancestors().skip(1).any(|dir| {
         let workspace = dir.join("pnpm-workspace.yaml");
         let manifest = detect_manifest::os_path(&dir.join("package.json"));
-        (may_follow(&workspace) && workspace.exists())
+        (may_follow(&workspace) && local_metadata(&workspace).is_ok())
             || read_local(Path::new(&manifest))
                 .is_ok_and(|bytes| bytes.windows(12).any(|w| w == b"\"workspaces\""))
     })
@@ -343,7 +352,10 @@ fn settings(
         ),
         // The scope a `--code-only` graph keeps (Graphify 0.9.101, #4923).
         crate::watch::build_flag(out, "code_only"),
-        content(&watch_root.join(rcfile::RC_FILENAME)),
+        {
+            let _scan = crate::fsutil::begin_scan(watch_root);
+            content(&watch_root.join(rcfile::RC_FILENAME))
+        },
         env,
     ))
 }
@@ -359,6 +371,9 @@ fn above(watch_root: &Path) -> String {
                 let mut found = entries
                     .flatten()
                     .filter_map(|e| {
+                        if crate::fsutil::entry_points_remote(&e) {
+                            return None;
+                        }
                         let name = e.file_name().to_string_lossy().into_owned();
                         if config_name(&name) {
                             Some((name, content(&e.path())))
@@ -688,8 +703,9 @@ pub fn record_vouches(out: &Path, graph: &Option<FileStat>) -> bool {
     let Some(graph) = graph else {
         return false;
     };
-    std::fs::read_to_string(out.join(STATE_FILE))
+    crate::fsutil::read_local(&out.join(STATE_FILE))
         .ok()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
         .and_then(|text| serde_json::from_str::<Record>(&text).ok())
         .is_some_and(|record| record.schema == SCHEMA && &record.graph == graph)
 }
@@ -788,7 +804,8 @@ pub struct Unchanged {
 /// manifest.json are the files it recorded, and no file the manifest lists
 /// has another modification time. An error takes the full rebuild.
 pub fn before_scan(out: &Path, watch_root: &Path, state: &State) -> Result<Pending, Changed> {
-    let text = std::fs::read_to_string(out.join(STATE_FILE)).map_err(|_| "no record")?;
+    let bytes = crate::fsutil::read_local(&out.join(STATE_FILE)).map_err(|_| "no record")?;
+    let text = String::from_utf8(bytes).map_err(|_| "record unreadable")?;
     let record = serde_json::from_str::<Record>(&text).map_err(|_| "record unreadable")?;
     let graph_path = out.join("graph.json");
     let manifest_path = out.join("manifest.json");
@@ -1184,8 +1201,9 @@ struct Base {
 /// The content-failed files the baseline lists, with their stats then
 /// (empty without a baseline).
 pub fn base_failed(out: &Path) -> BTreeMap<String, FileStat> {
-    std::fs::read_to_string(out.join(BASE_FILE))
+    crate::fsutil::read_local(&out.join(BASE_FILE))
         .ok()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
         .and_then(|text| serde_json::from_str::<Base>(&text).ok())
         .map(|base| base.failed)
         .unwrap_or_default()
@@ -1220,7 +1238,9 @@ pub fn note_base(out: &Path, state: Option<&State>, failed: &BTreeMap<String, Fi
 /// Whether the manifest can stand for what a full rebuild would extract
 /// (see [`BASE_FILE`]); the error says why not.
 pub fn base_matches(out: &Path, state: &State) -> Result<(), Changed> {
-    let text = std::fs::read_to_string(out.join(BASE_FILE)).map_err(|_| "no update baseline")?;
+    let bytes =
+        crate::fsutil::read_local(&out.join(BASE_FILE)).map_err(|_| "no update baseline")?;
+    let text = String::from_utf8(bytes).map_err(|_| "an unreadable update baseline")?;
     let base: Base = serde_json::from_str(&text).map_err(|_| "an unreadable update baseline")?;
     if base.schema != SCHEMA {
         return Err("another baseline layout");
@@ -1238,4 +1258,22 @@ pub fn base_matches(out: &Path, state: &State) -> Result<(), Changed> {
         return Err("manifest.json written by another command");
     }
     Ok(())
+}
+
+#[cfg(unix)]
+#[cfg(test)]
+mod security_tests {
+    use super::FileStat;
+
+    #[test]
+    fn filestat_refuses_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let top = crate::fsutil::resolve_missing(dir.path()).unwrap();
+        let real = top.join("real.txt");
+        let link = top.join("link.txt");
+        std::fs::write(&real, "hello").unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(FileStat::of(&real).is_some());
+        assert!(FileStat::of(&link).is_none());
+    }
 }

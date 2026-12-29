@@ -8,21 +8,173 @@ use crate::{Error, Result, integer, now, string};
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, path::Path};
 
-/// Rows of `sql` still present for each key (the repository binds first,
-/// then the key's columns), summed.
-fn still_present(
+/// Rows still present for single-column keys `(repository_id, key)` in
+/// `table`, summed in bounded chunks.
+fn still_present_single(
     db: &Connection,
-    sql: &str,
+    table: &str,
+    column: &str,
     repository: &str,
-    keys: impl Iterator<Item = Vec<String>>,
+    keys: &[String],
 ) -> Result<i64> {
-    let mut total = 0;
-    for key in keys {
-        total += db.query_row(
-            sql,
-            crate::db::params_from_iter(std::iter::once(repository.to_string()).chain(key)),
-            |r| r.get::<_, i64>(0),
+    if keys.is_empty() {
+        return Ok(0);
+    }
+    let sqlite = db.engine() == crate::db::Engine::Sqlite;
+    let sql = if sqlite {
+        format!(
+            "SELECT count(*) FROM {table} WHERE repository_id=? AND {column} IN (SELECT value FROM json_each(?))"
+        )
+    } else {
+        format!(
+            "SELECT count(*) FROM {table} WHERE repository_id=? AND {column} = ANY(CAST(?::text AS text[]))"
+        )
+    };
+    let mut stmt = db.prepare_cached(&sql)?;
+    let mut total = 0i64;
+    for chunk in keys.chunks(crate::db::Batch::ROWS) {
+        let arg = if sqlite {
+            json!(chunk).to_string()
+        } else {
+            crate::db::text_array(chunk)
+        };
+        total += stmt.query_row(params![repository, arg], |r| r.get::<_, i64>(0))?;
+    }
+    Ok(total)
+}
+
+fn delete_single_chunked(
+    db: &Connection,
+    table: &str,
+    column: &str,
+    repository: &str,
+    keys: &[String],
+) -> Result<()> {
+    if keys.is_empty() {
+        return Ok(());
+    }
+    let sqlite = db.engine() == crate::db::Engine::Sqlite;
+    let sql = if sqlite {
+        format!(
+            "DELETE FROM {table} WHERE repository_id=? AND {column} IN (SELECT value FROM json_each(?))"
+        )
+    } else {
+        format!(
+            "DELETE FROM {table} WHERE repository_id=? AND {column} = ANY(CAST(?::text AS text[]))"
+        )
+    };
+    let mut stmt = db.prepare_cached(&sql)?;
+    for chunk in keys.chunks(crate::db::Batch::ROWS) {
+        let arg = if sqlite {
+            json!(chunk).to_string()
+        } else {
+            crate::db::text_array(chunk)
+        };
+        stmt.execute(params![repository, arg])?;
+    }
+    Ok(())
+}
+
+fn still_present_originals(
+    db: &Connection,
+    repository: &str,
+    keys: &[(String, String)],
+) -> Result<i64> {
+    if keys.is_empty() {
+        return Ok(0);
+    }
+    let sqlite = db.engine() == crate::db::Engine::Sqlite;
+    let mut total = 0i64;
+    if sqlite {
+        let mut stmt = db.prepare_cached(
+            "SELECT count(*) FROM am_original_documents WHERE repository_id=?1 AND (source_id, sha256) IN (SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(?2))",
         )?;
+        for chunk in keys.chunks(crate::db::Batch::ROWS) {
+            total += stmt.query_row(params![repository, json!(chunk).to_string()], |r| {
+                r.get::<_, i64>(0)
+            })?;
+        }
+    } else {
+        let mut stmt = db.prepare_cached(
+            "SELECT count(*) FROM am_original_documents WHERE repository_id=?1 AND (source_id, sha256) IN (SELECT u.source_id, u.sha256 FROM unnest(CAST(?2::text AS text[]), CAST(?3::text AS text[])) AS u(source_id, sha256))",
+        )?;
+        for chunk in keys.chunks(crate::db::Batch::ROWS) {
+            let sources: Vec<&str> = chunk.iter().map(|(s, _)| s.as_str()).collect();
+            let shas: Vec<&str> = chunk.iter().map(|(_, h)| h.as_str()).collect();
+            total += stmt.query_row(
+                params![
+                    repository,
+                    crate::db::text_array(&sources),
+                    crate::db::text_array(&shas)
+                ],
+                |r| r.get::<_, i64>(0),
+            )?;
+        }
+    }
+    Ok(total)
+}
+
+fn delete_originals_chunked(
+    db: &Connection,
+    repository: &str,
+    keys: &[(String, String)],
+) -> Result<()> {
+    if keys.is_empty() {
+        return Ok(());
+    }
+    let sqlite = db.engine() == crate::db::Engine::Sqlite;
+    if sqlite {
+        let mut stmt = db.prepare_cached(
+            "DELETE FROM am_original_documents WHERE repository_id=?1 AND (source_id, sha256) IN (SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(?2))",
+        )?;
+        for chunk in keys.chunks(crate::db::Batch::ROWS) {
+            stmt.execute(params![repository, json!(chunk).to_string()])?;
+        }
+    } else {
+        let mut stmt = db.prepare_cached(
+            "DELETE FROM am_original_documents WHERE repository_id=?1 AND (source_id, sha256) IN (SELECT u.source_id, u.sha256 FROM unnest(CAST(?2::text AS text[]), CAST(?3::text AS text[])) AS u(source_id, sha256))",
+        )?;
+        for chunk in keys.chunks(crate::db::Batch::ROWS) {
+            let sources: Vec<&str> = chunk.iter().map(|(s, _)| s.as_str()).collect();
+            let shas: Vec<&str> = chunk.iter().map(|(_, h)| h.as_str()).collect();
+            stmt.execute(params![
+                repository,
+                crate::db::text_array(&sources),
+                crate::db::text_array(&shas)
+            ])?;
+        }
+    }
+    Ok(())
+}
+
+fn still_present_connector_rows(
+    db: &Connection,
+    table: &str,
+    repository: &str,
+    sources: &[String],
+) -> Result<i64> {
+    if sources.is_empty() {
+        return Ok(0);
+    }
+    let sqlite = db.engine() == crate::db::Engine::Sqlite;
+    let sql = if sqlite {
+        format!(
+            "SELECT count(*) FROM {table} x JOIN am_connectors c ON c.id=x.connector_id WHERE c.repository_id=?1 AND ('connector:'||x.connector_id||':'||x.id) IN (SELECT value FROM json_each(?2))"
+        )
+    } else {
+        format!(
+            "SELECT count(*) FROM {table} x JOIN am_connectors c ON c.id=x.connector_id WHERE c.repository_id=?1 AND ('connector:'||x.connector_id||':'||x.id) = ANY(CAST(?2::text AS text[]))"
+        )
+    };
+    let mut stmt = db.prepare_cached(&sql)?;
+    let mut total = 0i64;
+    for chunk in sources.chunks(crate::db::Batch::ROWS) {
+        let arg = if sqlite {
+            json!(chunk).to_string()
+        } else {
+            crate::db::text_array(chunk)
+        };
+        total += stmt.query_row(params![repository, arg], |r| r.get::<_, i64>(0))?;
     }
     Ok(total)
 }
@@ -40,6 +192,7 @@ pub(crate) fn delete_project(
     identifier: &str,
     mut removed: Value,
     graph_cache: bool,
+    pack_directory: Option<&Path>,
 ) -> Result<Value> {
     let connectors: Vec<String> = rows(
         db,
@@ -64,6 +217,12 @@ pub(crate) fn delete_project(
     if graph_cache && let Some(cache) = crate::graph_projection::cache_root(db, identifier) {
         crate::graph_materialize::purge(&cache)?;
     }
+    if let Some(directory) = pack_directory {
+        let packs = crate::muse_code::purge_packs(directory, identifier)?;
+        if packs > 0 {
+            removed["muse_code_packs"] = json!(packs);
+        }
+    }
     crate::passage_index::clear(db, identifier)?;
     db.execute("DELETE FROM repo_projects WHERE id=?", [identifier])?;
     store::merge_search(db)?;
@@ -80,16 +239,24 @@ fn delete_with_copies(
     p: &store::Principal,
     identifier: &str,
     mut removed: Value,
+    pack_directory: Option<&Path>,
 ) -> Result<Value> {
     let copies = crate::folders::scratch_projects(db, identifier)?;
     let mut scratch = Vec::with_capacity(copies.len());
     for copy in &copies {
-        scratch.push(delete_project(db, p, copy, json!({}), true)?);
+        scratch.push(delete_project(
+            db,
+            p,
+            copy,
+            json!({}),
+            true,
+            pack_directory,
+        )?);
     }
     if !copies.is_empty() {
         removed["pr_scratch_projects"] = json!(copies);
     }
-    let receipt = delete_project(db, p, identifier, removed, true)?;
+    let receipt = delete_project(db, p, identifier, removed, true, pack_directory)?;
     let mut result = json!({"deleted":true,"local_backups_are_separate":true,"receipt":receipt});
     if !scratch.is_empty() {
         result["pr_scratch_projects"] = json!(scratch);
@@ -218,6 +385,7 @@ impl Store {
         operation: &str,
         args: &Value,
     ) -> Result<Value> {
+        let mut pruned_repository: Option<String> = None;
         let mut result = self.authorized(workspace,token,"admin",|db,p| {
             let repository=repo(db,p,string(args,"repository_id",100)?)?;
             let identifier=s(&repository,"id");
@@ -240,7 +408,7 @@ impl Store {
                 },
                 "project.delete"=>{
                     if args["expected_snapshot"]!=repository["snapshot"] {return Err(Error::conflict("Project snapshot changed; inspect it before deleting"));}
-                    delete_with_copies(db,p,identifier,json!({}))
+                    delete_with_copies(db,p,identifier,json!({}),Some(&self.directory))
                 },
                 "storage.prune"=>{
                     let keep=integer(args,"keep_snapshots",20,1000)?.max(1);
@@ -258,43 +426,51 @@ impl Store {
                             let manifest:Value=serde_json::from_str(s(snapshot,"manifest"))?;
                             for value in manifest.as_object().into_iter().flat_map(|o|o.values()) {if let Some(sha)=value["sha256"].as_str(){objects.insert(sha.to_string());}}
                         } else {
-                            db.execute("DELETE FROM repo_snapshots WHERE repository_id=? AND sha256=?",params![identifier,s(snapshot,"sha256")])?;
                             snapshots_removed.push(s(snapshot,"sha256").to_string());
                         }
                     }
+                    delete_single_chunked(db, "repo_snapshots", "sha256", identifier, &snapshots_removed)?;
                     for revision in rows(db,"SELECT r.data FROM repo_memory_revisions r JOIN repo_memories m ON m.id=r.memory_id WHERE m.repository_id=?",[identifier])? {
                         let mut memory:Value=serde_json::from_str(s(&revision,"data"))?;decode(&mut memory,"data")?;
                         for sha in memory["data"]["dependencies"].as_object().into_iter().flat_map(|o|o.values()).filter_map(Value::as_str){objects.insert(sha.to_string());}
                     }
+                    for pending in rows(db,"SELECT manifest FROM repo_syncs WHERE repository_id=? AND state IN ('pending','preparing')",[identifier])? {
+                        if let Ok(manifest)=serde_json::from_str::<Value>(s(&pending,"manifest")) {
+                            for value in manifest.as_object().into_iter().flat_map(|o|o.values()) {
+                                if let Some(sha)=value["sha256"].as_str() {
+                                    objects.insert(sha.to_string());
+                                }
+                            }
+                        }
+                    }
                     // Documents a provider deleted: hidden since, erased now.
-                    let absent=deletion::erase_absent(db,&p.workspace,identifier)?;
+                    let absent:Vec<String>=deletion::erase_absent(db,&p.workspace,identifier)?.into_iter().collect();
                     let mut freed=0;
                     for object in rows(db,"SELECT sha256,bytes FROM repo_objects WHERE repository_id=?",[identifier])? {
-                        if !objects.contains(s(&object,"sha256")){freed+=object["bytes"].as_u64().unwrap_or(0);db.execute("DELETE FROM repo_objects WHERE repository_id=? AND sha256=?",params![identifier,s(&object,"sha256")])?;objects_removed.push(s(&object,"sha256").to_string());}
+                        if !objects.contains(s(&object,"sha256")){freed+=object["bytes"].as_u64().unwrap_or(0);objects_removed.push(s(&object,"sha256").to_string());}
                     }
+                    delete_single_chunked(db, "repo_objects", "sha256", identifier, &objects_removed)?;
                     let syncs_removed=db.execute("DELETE FROM repo_syncs WHERE repository_id=? AND state NOT IN ('pending','preparing')",[identifier])?;
                     let mut originals_freed=0;
                     for original in rows(db,"SELECT source_id,sha256,text_sha256,length(bytes) AS bytes FROM am_original_documents WHERE repository_id=?",[identifier])? {
                         // Keep originals referenced by any retained source object, including snapshots.
                         let current=one(db,"SELECT 1 AS yes FROM am_connector_docs WHERE connector_id IN (SELECT id FROM am_connectors WHERE repository_id=?) AND 'connector:'||connector_id||':'||id=? AND present=1 AND json_extract(metadata,'$.provider_metadata.original_sha256')=?",params![identifier,s(&original,"source_id"),s(&original,"sha256")])?.is_some();
                         if !current && !objects.contains(s(&original,"text_sha256")){
-                            originals_freed+=original["bytes"].as_u64().unwrap_or(0);db.execute("DELETE FROM am_original_documents WHERE repository_id=? AND source_id=? AND sha256=?",params![identifier,s(&original,"source_id"),s(&original,"sha256")])?;
+                            originals_freed+=original["bytes"].as_u64().unwrap_or(0);
                             originals_removed.push((s(&original,"source_id").to_string(),s(&original,"sha256").to_string()));
                         }
                     }
-                    // The indexes keep the terms of files that changed or went
-                    // away until they are merged: merged here, so they go too.
-                    crate::passage_index::merge_on(db,identifier)?;
+                    delete_originals_chunked(db, identifier, &originals_removed)?;
                     store::merge_search(db)?;
                     let mut result=json!({"bytes_reclaimed":freed+originals_freed,"original_bytes_reclaimed":originals_freed,"kept_snapshots":keep_snapshots.len(),"memory_revisions_preserved":true,"deleted_documents_erased":absent.len()});
                     if !(snapshots_removed.is_empty() && objects_removed.is_empty() && originals_removed.is_empty() && absent.is_empty()) {
                         // Re-count what was pruned, then sign: no silent deletion.
                         let remaining=json!({
-                            "repo_snapshots":still_present(db,"SELECT count(*) FROM repo_snapshots WHERE repository_id=? AND sha256=?",identifier,snapshots_removed.iter().map(|k|vec![k.clone()]))?,
-                            "repo_objects":still_present(db,"SELECT count(*) FROM repo_objects WHERE repository_id=? AND sha256=?",identifier,objects_removed.iter().map(|k|vec![k.clone()]))?,
-                            "am_original_documents":still_present(db,"SELECT count(*) FROM am_original_documents WHERE repository_id=? AND source_id=? AND sha256=?",identifier,originals_removed.iter().map(|(a,b)|vec![a.clone(),b.clone()]))?,
-                            "am_connector_docs":still_present(db,"SELECT count(*) FROM am_connector_docs d JOIN am_connectors c ON c.id=d.connector_id WHERE c.repository_id=? AND 'connector:'||d.connector_id||':'||d.id=?",identifier,absent.iter().map(|k|vec![k.clone()]))?,
-                            "am_connector_versions":still_present(db,"SELECT count(*) FROM am_connector_versions v JOIN am_connectors c ON c.id=v.connector_id WHERE c.repository_id=? AND 'connector:'||v.connector_id||':'||v.id=?",identifier,absent.iter().map(|k|vec![k.clone()]))?,
+                            "repo_snapshots":still_present_single(db,"repo_snapshots","sha256",identifier,&snapshots_removed)?,
+                            "repo_objects":still_present_single(db,"repo_objects","sha256",identifier,&objects_removed)?,
+                            "am_original_documents":still_present_originals(db,identifier,&originals_removed)?,
+                            "am_connector_docs":still_present_connector_rows(db,"am_connector_docs",identifier,&absent)?,
+                            "am_connector_versions":still_present_connector_rows(db,"am_connector_versions",identifier,&absent)?,
                         });
                         pruned.extend(snapshots_removed.iter().map(|k|format!("snapshot:{k}")));
                         pruned.extend(objects_removed.iter().map(|k|format!("object:{k}")));
@@ -303,6 +479,7 @@ impl Store {
                         let removed=json!({"repo_snapshots":snapshots_removed.len(),"repo_objects":objects_removed.len(),"repo_syncs":syncs_removed,"am_original_documents":originals_removed.len(),"am_connector_docs":absent.len(),"bytes":freed+originals_freed});
                         result["receipt"]=deletion::rows_receipt(db,p,identifier,"storage.prune","storage",json!({"keep_snapshots":keep}),removed,&pruned,remaining,false)?;
                     }
+                    pruned_repository=Some(identifier.to_string());
                     Ok(result)
                 },
                 "retention.apply"=>{
@@ -321,6 +498,16 @@ impl Store {
                 _=>Err(Error::bad("Unknown maintenance operation"))
             }
         })?;
+        if let Some(identifier) = pruned_repository {
+            // The passage index keeps the terms of files that changed or went
+            // away until it is merged: merged outside the write transaction
+            // so segment merging never holds the store write lock.
+            // The prune is committed by now: its receipt is returned
+            // whatever happens to the merge, which a later one does again.
+            if let Err(error) = crate::passage_index::merge_store(self, &identifier) {
+                result["passage_index"] = json!({"error": error.message});
+            }
+        }
         if result.get("receipt").is_some() {
             // After commit, flush the deleted pages' old images out of the WAL.
             result["storage"] = deletion::checkpoint(self)?;
@@ -345,7 +532,13 @@ impl Store {
                     "Project snapshot changed since the offboarding plan was shown; run graphicle offboard again",
                 ));
             }
-            delete_with_copies(db, p, identifier, json!({"offboarding": offboarding}))
+            delete_with_copies(
+                db,
+                p,
+                identifier,
+                json!({"offboarding": offboarding}),
+                Some(&self.directory),
+            )
         })?;
         result["storage"] = deletion::checkpoint(self)?;
         Ok(result)
@@ -358,6 +551,12 @@ impl Store {
     pub fn backup(&self, path: &Path) -> Result<Value> {
         if self.engine() == crate::db::Engine::Sqlite {
             return self.backup_sqlite(path);
+        }
+        if crate::db::read_only() {
+            return Err(Error::bad(format!(
+                "{}: PostgreSQL backup scrubs credentials in a temporary server-side schema and requires a writable database",
+                crate::db::READ_ONLY_REFUSAL
+            )));
         }
         if path.exists() || path.is_symlink() {
             return Err(Error::bad(format!(

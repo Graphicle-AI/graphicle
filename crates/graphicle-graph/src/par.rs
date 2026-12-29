@@ -5,7 +5,11 @@
 //! effects afterwards (index updates, counters, lists) do so exactly as a
 //! sequential loop would.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{
+    Arc, Condvar, Mutex, OnceLock,
+    atomic::{AtomicUsize, Ordering},
+    mpsc,
+};
 
 /// Stack size of every thread that parses or extracts source files: the
 /// engine program's command thread, the extraction and resolution workers
@@ -15,9 +19,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 /// spawned thread is 2 MiB and a main thread usually has 8 MiB.
 pub const PARSE_STACK: usize = 32 << 20;
 
+const MAX_POOL_WORKERS: usize = 64;
+const REAPER_QUEUE_CAP: usize = 64;
+
 thread_local! {
     /// Whether this thread was started with [`PARSE_STACK`] by this crate.
     static ON_PARSE_STACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether this thread is a persistent worker inside [`PARSE_POOL`].
+    static IN_POOL_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Whether the calling thread has [`PARSE_STACK`] (it was started by
@@ -111,23 +120,302 @@ pub fn try_pool<R: Send>(workers: usize, work: impl Fn() -> R + Sync) -> std::io
     }
 }
 
-/// What each of up to `workers` [`PARSE_STACK`] threads running `work`
-/// returned, or `None` when the system refused them all.
-fn started_workers<R: Send>(workers: usize, work: &(impl Fn() -> R + Sync)) -> Option<Vec<R>> {
-    std::thread::scope(|scope| {
-        let handles = (0..workers.max(1))
-            .filter_map(|_| spawn_scoped_parse(scope, work).ok())
-            .collect::<Vec<_>>();
-        if handles.is_empty() {
+fn test_take_spawn_budget() -> std::io::Result<()> {
+    #[cfg(test)]
+    {
+        if REFUSE_SPAWNS.with(std::cell::Cell::get) {
+            return Err(std::io::Error::other("thread refused (test)"));
+        }
+        if let Some(left) = SPAWNS_LEFT.with(std::cell::Cell::get) {
+            if left == 0 {
+                return Err(std::io::Error::other("thread refused (test)"));
+            }
+            SPAWNS_LEFT.with(|spawns| spawns.set(Some(left - 1)));
+        }
+    }
+    Ok(())
+}
+
+struct DoneSignal {
+    done: Mutex<bool>,
+    cv: Condvar,
+}
+
+impl DoneSignal {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            done: Mutex::new(false),
+            cv: Condvar::new(),
+        })
+    }
+
+    fn signal(&self) {
+        let mut guard = self
+            .done
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = true;
+        self.cv.notify_one();
+    }
+
+    fn wait(&self) {
+        let mut guard = self
+            .done
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while !*guard {
+            guard = self
+                .cv
+                .wait(guard)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+}
+
+struct RawJob {
+    ctx: *const (),
+    run: unsafe fn(*const ()),
+    done: Arc<DoneSignal>,
+}
+
+// SAFETY: `RawJob` is only handed to a pool worker while a stack-allocated guard
+// on the dispatching thread blocks on `done.wait()` before any borrowed state in
+// `ctx` drops or moves, and `run` only touches `Sync`/`Send`-guarded state.
+unsafe impl Send for RawJob {}
+
+struct WorkerSlot {
+    state: Mutex<Option<RawJob>>,
+    cv: Condvar,
+}
+
+impl WorkerSlot {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(None),
+            cv: Condvar::new(),
+        })
+    }
+
+    fn dispatch(&self, job: RawJob) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        debug_assert!(guard.is_none());
+        *guard = Some(job);
+        self.cv.notify_one();
+    }
+}
+
+struct ParsePool {
+    idle: Mutex<Vec<Arc<WorkerSlot>>>,
+    spawned: AtomicUsize,
+}
+
+impl ParsePool {
+    const fn new() -> Self {
+        Self {
+            idle: Mutex::new(Vec::new()),
+            spawned: AtomicUsize::new(0),
+        }
+    }
+
+    fn acquire_worker(&'static self) -> Option<Arc<WorkerSlot>> {
+        if let Some(slot) = self
+            .idle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pop()
+        {
+            return Some(slot);
+        }
+        let reserved = self
+            .spawned
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < MAX_POOL_WORKERS).then_some(n + 1)
+            })
+            .is_ok();
+        if !reserved {
             return None;
         }
-        Some(
-            handles
-                .into_iter()
-                .map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
-                .collect(),
-        )
-    })
+        let slot = WorkerSlot::new();
+        let worker_slot = Arc::clone(&slot);
+        match parse_builder()
+            .name("graphicle-pool".into())
+            .spawn(move || {
+                mark_parse_stack();
+                IN_POOL_WORKER.with(|on| on.set(true));
+                loop {
+                    let job = {
+                        let mut guard = worker_slot
+                            .state
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        while guard.is_none() {
+                            guard = worker_slot
+                                .cv
+                                .wait(guard)
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        }
+                        guard.take()
+                    };
+                    if let Some(job) = job {
+                        // SAFETY: The caller's `BatchGuard` / `HopGuard` waits unconditionally
+                        // on `job.done` before `job.ctx` is dropped or moved.
+                        unsafe { (job.run)(job.ctx) };
+                        self.return_idle(Arc::clone(&worker_slot));
+                        job.done.signal();
+                    }
+                }
+            }) {
+            Ok(_) => Some(slot),
+            Err(_) => {
+                self.spawned.fetch_sub(1, Ordering::AcqRel);
+                None
+            }
+        }
+    }
+
+    fn return_idle(&self, slot: Arc<WorkerSlot>) {
+        self.idle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(slot);
+    }
+}
+
+static PARSE_POOL: ParsePool = ParsePool::new();
+
+struct BatchGuard {
+    dones: Vec<Arc<DoneSignal>>,
+}
+
+impl Drop for BatchGuard {
+    fn drop(&mut self) {
+        for done in &self.dones {
+            done.wait();
+        }
+    }
+}
+
+struct HopGuard {
+    done: Arc<DoneSignal>,
+}
+
+impl Drop for HopGuard {
+    fn drop(&mut self) {
+        self.done.wait();
+    }
+}
+
+struct SlotCtx<'a, R, F> {
+    work: &'a F,
+    overrides: &'a crate::rcfile::Snapshot,
+    out: Mutex<Option<std::thread::Result<R>>>,
+}
+
+unsafe fn run_batch_slot<R: Send, F: Fn() -> R + Sync>(ptr: *const ()) {
+    // SAFETY: `ptr` points to an initialized element of `contexts` kept stationary
+    // on the caller's stack until `BatchGuard::drop` completes after `done.signal()`.
+    let ctx = unsafe { &*ptr.cast::<SlotCtx<'_, R, F>>() };
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _overrides = ctx.overrides.install_scoped();
+        (ctx.work)()
+    }));
+    *ctx.out
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(res);
+}
+
+struct HopCtx<F, T> {
+    input: Mutex<Option<(F, Carried)>>,
+    out: Mutex<Option<std::thread::Result<(T, Notes)>>>,
+}
+
+unsafe fn run_hop_slot<T: Send, F: FnOnce() -> T + Send>(ptr: *const ()) {
+    // SAFETY: `ptr` points to `HopCtx<F, T>` kept stationary on the caller's stack
+    // until `HopGuard::drop` completes after `done.signal()`.
+    let ctx = unsafe { &*ptr.cast::<HopCtx<F, T>>() };
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let (f, carried) = ctx
+            .input
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+            .expect("the parse thread takes the work once");
+        let _restore_rc = crate::rcfile::snapshot().install_scoped();
+        let before = carried.overrides.clone();
+        (carried.run(f), Notes::take(&before))
+    }));
+    *ctx.out
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(res);
+}
+
+/// What each of up to `workers` [`PARSE_STACK`] threads running `work`
+/// returned, or `None` when the system refused them all.
+fn started_workers<R: Send, F: Fn() -> R + Sync>(workers: usize, work: &F) -> Option<Vec<R>> {
+    if IN_POOL_WORKER.with(std::cell::Cell::get) {
+        return None;
+    }
+    let requested = workers.max(1);
+    let mut slots = Vec::with_capacity(requested);
+    for _ in 0..requested {
+        if test_take_spawn_budget().is_err() {
+            break;
+        }
+        let Some(slot) = PARSE_POOL.acquire_worker() else {
+            break;
+        };
+        slots.push(slot);
+    }
+    if slots.is_empty() {
+        return None;
+    }
+    let overrides = crate::rcfile::snapshot();
+    let contexts: Vec<SlotCtx<'_, R, F>> = (0..slots.len())
+        .map(|_| SlotCtx {
+            work,
+            overrides: &overrides,
+            out: Mutex::new(None),
+        })
+        .collect();
+    let mut guard = BatchGuard {
+        dones: Vec::with_capacity(slots.len()),
+    };
+    for (slot, ctx) in slots.into_iter().zip(contexts.iter()) {
+        let done = DoneSignal::new();
+        guard.dones.push(Arc::clone(&done));
+        slot.dispatch(RawJob {
+            ctx: (ctx as *const SlotCtx<'_, R, F>).cast::<()>(),
+            run: run_batch_slot::<R, F>,
+            done,
+        });
+    }
+    drop(guard);
+
+    let mut out = Vec::with_capacity(contexts.len());
+    let mut first_panic = None;
+    for ctx in &contexts {
+        let res = ctx
+            .out
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+            .expect("worker produced a result");
+        match res {
+            Ok(val) => out.push(val),
+            Err(payload) => {
+                if first_panic.is_none() {
+                    first_panic = Some(payload);
+                }
+            }
+        }
+    }
+    if let Some(payload) = first_panic {
+        std::panic::resume_unwind(payload);
+    }
+    Some(out)
 }
 
 /// The calling thread's scoped state that work moved to a parse thread
@@ -224,12 +512,46 @@ fn on_parse_thread<T: Send, F: FnOnce() -> T + Send>(f: F) -> Result<T, (F, std:
     if on_parse_stack() {
         return Ok(f());
     }
+    if let Err(e) = test_take_spawn_budget() {
+        return Err((f, e));
+    }
     let carried = Carried::here();
+    if let Some(slot) = PARSE_POOL.acquire_worker() {
+        let ctx = HopCtx {
+            input: Mutex::new(Some((f, carried))),
+            out: Mutex::new(None),
+        };
+        let done = DoneSignal::new();
+        let guard = HopGuard {
+            done: Arc::clone(&done),
+        };
+        slot.dispatch(RawJob {
+            ctx: (&ctx as *const HopCtx<F, T>).cast::<()>(),
+            run: run_hop_slot::<T, F>,
+            done,
+        });
+        drop(guard);
+        return match ctx
+            .out
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+            .expect("the parse thread produces an outcome")
+        {
+            Ok((out, notes)) => {
+                notes.add();
+                Ok(out)
+            }
+            Err(payload) => std::panic::resume_unwind(payload),
+        };
+    }
+    // Pool is saturated by other callers: fall back to a one-off scoped parse thread.
     // `f` stays here until the thread takes it, so a refused thread hands it
     // back.
-    let slot = std::sync::Mutex::new(Some((f, carried)));
+    let slot = Mutex::new(Some((f, carried)));
     std::thread::scope(|scope| {
-        let spawned = spawn_scoped_parse(scope, || {
+        let spawned = parse_builder().spawn_scoped(scope, || {
+            mark_parse_stack();
             let taken = slot
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -347,13 +669,31 @@ pub fn map_with<T: Sync, S, R: Send>(
         .collect()
 }
 
-/// Free `value` on a background thread: releasing a corpus worth of small
-/// allocations takes tens of milliseconds that nothing needs to wait for.
-/// (If the thread cannot be started, the value is freed here.)
+fn reaper_sender() -> &'static mpsc::SyncSender<Box<dyn FnOnce() + Send>> {
+    static REAPER: OnceLock<mpsc::SyncSender<Box<dyn FnOnce() + Send>>> = OnceLock::new();
+    REAPER.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel::<Box<dyn FnOnce() + Send>>(REAPER_QUEUE_CAP);
+        let _ = std::thread::Builder::new()
+            .name("graphicle-release".into())
+            .spawn(move || {
+                while let Ok(task) = rx.recv() {
+                    task();
+                }
+            });
+        tx
+    })
+}
+
+/// Free `value` on a single bounded background reaper thread: releasing a
+/// corpus worth of small allocations takes tens of milliseconds that nothing
+/// needs to wait for. (If the reaper queue is full or unavailable, the value
+/// is freed inline on the caller's thread.)
 pub fn drop_later<T: Send + 'static>(value: T) {
-    let _ = std::thread::Builder::new()
-        .name("graphicle-release".into())
-        .spawn(move || drop(value));
+    let task: Box<dyn FnOnce() + Send> = Box::new(move || drop(value));
+    match reaper_sender().try_send(task) {
+        Ok(()) => {}
+        Err(mpsc::TrySendError::Full(task) | mpsc::TrySendError::Disconnected(task)) => task(),
+    }
 }
 
 // The executable's allocator is mimalloc (main.rs). libmimalloc-sys declares

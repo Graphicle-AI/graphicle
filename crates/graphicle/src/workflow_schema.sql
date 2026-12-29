@@ -6,6 +6,9 @@ CREATE TABLE IF NOT EXISTS am_jobs (
  result TEXT, error TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
  UNIQUE(repository_id,kind,input_hash));
 CREATE INDEX IF NOT EXISTS am_jobs_ready ON am_jobs(state,not_before,priority);
+CREATE INDEX IF NOT EXISTS am_jobs_leased ON am_jobs(state,lease_until);
+CREATE INDEX IF NOT EXISTS am_jobs_repository ON am_jobs(repository_id,state);
+CREATE INDEX IF NOT EXISTS am_jobs_principal ON am_jobs(principal_hash,state);
 CREATE TABLE IF NOT EXISTS am_model_calls (
  id TEXT PRIMARY KEY, repository_id TEXT NOT NULL REFERENCES repo_projects(id) ON DELETE CASCADE,
  job_id TEXT REFERENCES am_jobs(id) ON DELETE CASCADE, provider TEXT NOT NULL, model TEXT NOT NULL,
@@ -61,6 +64,7 @@ CREATE TABLE IF NOT EXISTS am_connectors (
  state TEXT NOT NULL, cursor TEXT, generation INTEGER NOT NULL DEFAULT 0, last_sync TEXT,
  error TEXT, created_at TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS am_connectors_project ON am_connectors(repository_id);
+CREATE INDEX IF NOT EXISTS am_connectors_repository ON am_connectors(repository_id,state);
 CREATE TABLE IF NOT EXISTS am_connector_docs (
  connector_id TEXT NOT NULL REFERENCES am_connectors(id) ON DELETE CASCADE,
  id TEXT NOT NULL, content TEXT NOT NULL, sha256 TEXT NOT NULL, metadata TEXT NOT NULL,
@@ -119,6 +123,7 @@ CREATE TABLE IF NOT EXISTS am_forgotten_sources (
 -- What removing a project, a job, a memory, a claim or an entity looks up by
 -- its id: without these, each removed row reads the whole table.
 CREATE INDEX IF NOT EXISTS am_model_calls_job ON am_model_calls(job_id);
+CREATE INDEX IF NOT EXISTS am_call_reservations_job ON am_call_reservations(job_id);
 CREATE INDEX IF NOT EXISTS am_claims_memory ON am_claims(memory_id);
 CREATE INDEX IF NOT EXISTS am_claim_events_claim ON am_claim_events(claim_id);
 CREATE INDEX IF NOT EXISTS am_entity_links_claim ON am_entity_links(claim_id);

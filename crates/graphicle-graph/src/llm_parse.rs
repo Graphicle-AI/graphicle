@@ -307,16 +307,22 @@ pub fn mark_hollow(v: &mut Value, raw: Option<&str>, backend: &str, d: &mut Diag
     }
 }
 pub fn envelope_after_preamble(stdout: &str) -> Option<Value> {
+    let mut attempts = 0usize;
+    let mut line_start = true;
     for (i, c) in stdout.char_indices() {
-        if c != '{' && c != '[' {
-            continue;
+        if line_start && matches!(c, '{' | '[') {
+            attempts += 1;
+            if attempts > 64 {
+                break;
+            }
+            let mut stream = serde_json::Deserializer::from_str(&stdout[i..]).into_iter::<Value>();
+            if let Some(Ok(v)) = stream.next()
+                && (v.is_object() || v.is_array())
+            {
+                return Some(v);
+            }
         }
-        let mut stream = serde_json::Deserializer::from_str(&stdout[i..]).into_iter::<Value>();
-        if let Some(Ok(v)) = stream.next()
-            && (v.is_object() || v.is_array())
-        {
-            return Some(v);
-        }
+        line_start = c == '\n' || (line_start && c.is_ascii_whitespace());
     }
     None
 }
@@ -337,10 +343,7 @@ pub fn cli_envelope(stdout: &str) -> Result<Value> {
         Err("claude -p returned a non-object envelope".into())
     }
 }
-pub fn cli_error(stdout: &str) -> String {
-    let Ok(e) = cli_envelope(stdout) else {
-        return String::new();
-    };
+pub fn cli_error_from(e: &Value) -> String {
     if !truth(&e["is_error"]) {
         return String::new();
     }
@@ -350,6 +353,12 @@ pub fn cli_error(stdout: &str) -> String {
         .filter(|s| !s.is_empty())
         .unwrap_or("unspecified error")
         .to_owned()
+}
+pub fn cli_error(stdout: &str) -> String {
+    let Ok(e) = cli_envelope(stdout) else {
+        return String::new();
+    };
+    cli_error_from(&e)
 }
 pub fn mark_partial(result: &mut Value) {
     for key in KEYS {
@@ -444,5 +453,20 @@ mod tests {
             &mut said,
         );
         assert_eq!(answer["nodes"][0]["id"], "a", "{answer}");
+    }
+}
+
+#[cfg(test)]
+mod m2c_tests {
+    use super::envelope_after_preamble;
+
+    #[test]
+    fn envelope_after_preamble_handles_large_preamble_in_linear_time() {
+        let mut payload = "ignored noise without braces\n".repeat(4000);
+        payload.push_str(
+            r#"{"type":"result","result":"{\"nodes\":[],\"edges\":[],\"hyperedges\":[]}"}"#,
+        );
+        let parsed = envelope_after_preamble(&payload).expect("envelope parsed");
+        assert_eq!(parsed["type"], "result");
     }
 }

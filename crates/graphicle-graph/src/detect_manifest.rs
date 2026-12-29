@@ -6,7 +6,6 @@ use md5::{Digest, Md5};
 use serde_json::{Map, Value, json};
 use std::{
     collections::{HashMap, HashSet},
-    fs::{self, File},
     io::Read,
     path::{Path, PathBuf},
 };
@@ -36,9 +35,8 @@ pub fn os_path(path: &Path) -> String {
         }
     }
 }
-pub fn md5_file(path: &Path) -> String {
-    let hash = || -> std::io::Result<String> {
-        let mut f = File::open(os_path(path))?;
+pub(crate) fn md5_reader(f: &mut impl Read) -> String {
+    let mut hash = || -> std::io::Result<String> {
         let mut h = Md5::new();
         let mut buf = [0u8; 65536];
         loop {
@@ -52,8 +50,17 @@ pub fn md5_file(path: &Path) -> String {
     };
     hash().unwrap_or_default()
 }
+pub fn md5_file(path: &Path) -> String {
+    let Ok(mut f) = fsutil::open_local(path) else {
+        return String::new();
+    };
+    if !f.metadata().is_ok_and(|m| m.is_file()) {
+        return String::new();
+    }
+    md5_reader(&mut f)
+}
 pub fn mtime(path: &Path) -> std::io::Result<f64> {
-    let m = fs::metadata(os_path(path))?;
+    let m = fsutil::local_metadata(path)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -97,16 +104,24 @@ fn looks_absolute(key: &str) -> bool {
             && matches!(bytes[2], b'\\' | b'/'))
 }
 pub fn to_absolute_from_storage(key: &str, root: &Path) -> Result<String> {
+    let home = fsutil::share_home(root);
+    if fsutil::leaves_share(home.as_deref(), Path::new(key)) {
+        return Err(fsutil::refused().into());
+    }
     if looks_absolute(key) {
         return Ok(normpath_own_flavor(key));
     }
     // Only the key's own dot segments are normalized (#1964): a relative key
     // and an equivalent absolute key collapse to one string.
-    Ok(paths::nfc(&paths::normpath(&fsutil::path_string(
+    let resolved = paths::nfc(&paths::normpath(&fsutil::path_string(
         &fsutil::resolve_missing(root)
             .map_err(crate::Error::from)?
             .join(Path::new(key)),
-    ))))
+    )));
+    if fsutil::leaves_share(home.as_deref(), Path::new(&resolved)) {
+        return Err(fsutil::refused().into());
+    }
+    Ok(resolved)
 }
 /// `_normpath_own_flavor` (0.9.71): dot-segment normalize an absolute key
 /// under its own platform's syntax, so a foreign key stays readable there.
@@ -244,6 +259,7 @@ pub fn manifest_storage_anchor(path: &Path, root: &Path) -> PathBuf {
     root.to_path_buf()
 }
 pub fn load_manifest(path: &Path, root: Option<&Path>) -> Value {
+    let _scan = root.map(fsutil::begin_scan);
     let Some(raw) = crate::fsutil::read_local(path)
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
@@ -264,6 +280,9 @@ pub fn load_manifest(path: &Path, root: Option<&Path>) -> Value {
             .unwrap_or(Path::new("")),
     );
     Value::Object(collapse_duplicates(raw, |key| {
+        if !home.admits(Path::new(key)) {
+            return None;
+        }
         let key = match &anchor {
             Some(anchor) => paths::nfc(&to_absolute_from_storage(key, anchor).ok()?),
             None => paths::nfc(key),
@@ -373,8 +392,11 @@ fn checkout_prefix(abs_key: &str, relative_keys: &HashSet<String>, home: &Home) 
             return None;
         }
         let prefix = parts[..i].join("/");
-        (!matches!(prefix.as_str(), "" | "/" | "\\") && home.is_dir(Path::new(&prefix)))
-            .then_some(prefix)
+        let prefix_path = Path::new(&prefix);
+        (!matches!(prefix.as_str(), "" | "/" | "\\")
+            && home.may_follow(prefix_path)
+            && fsutil::local_metadata(prefix_path).is_ok_and(|m| m.is_dir()))
+        .then_some(prefix)
     })
 }
 /// `_previous_checkout_absolute_keys` (0.9.80, #3581): absolute keys that
@@ -413,6 +435,7 @@ pub fn save_manifest(
     kind: &str,
     options: &ManifestOptions,
 ) -> Result<()> {
+    let _scan = options.root.as_deref().map(fsutil::begin_scan);
     // Another root may have activated different overrides in this thread.
     if let Some(root) = &options.root {
         crate::rcfile::activate_language_overrides(root);
@@ -425,14 +448,26 @@ pub fn save_manifest(
     let clear = index(options.clear_semantic.as_deref());
     let clear_ast = index(options.clear_ast.as_deref());
     let ast_empty = index(options.ast_empty.as_deref());
+    let home = Home::of(
+        options
+            .root
+            .as_deref()
+            .or_else(|| path.parent())
+            .unwrap_or(path),
+    );
     let root = options
         .root
         .as_ref()
         .map(|r| fsutil::resolve_missing(r).unwrap_or_else(|_| r.clone()));
     let in_root = |p: &str| {
+        let entry_path = Path::new(p);
+        if !home.admits(entry_path) {
+            return false;
+        }
         root.as_ref().is_some_and(|r| {
-            Path::new(p).starts_with(r)
-                || fsutil::resolve_missing(Path::new(p)).is_ok_and(|p| p.starts_with(r))
+            entry_path.starts_with(r)
+                || (fsutil::may_follow(entry_path)
+                    && fsutil::resolve_missing(entry_path).is_ok_and(|p| p.starts_with(r)))
         })
     };
     let all = files
@@ -459,12 +494,15 @@ pub fn save_manifest(
         _ => HashSet::new(),
     };
     let mut manifest = Map::new();
-    let home = Home::of(root.as_deref().or_else(|| path.parent()).unwrap_or(path));
     for (p, entry) in existing {
         let Some(mut entry) = normalized_entry(entry) else {
             continue;
         };
-        if !home.exists(Path::new(p)) {
+        let entry_path = Path::new(p);
+        if !home.admits(entry_path)
+            || !fsutil::may_follow(entry_path)
+            || fsutil::local_metadata(entry_path).is_err()
+        {
             continue;
         }
         if stale_checkout.contains(p) {
@@ -597,6 +635,7 @@ pub fn incremental_from_full(
     kind: &str,
     root: Option<&Path>,
 ) -> Result<Value> {
+    let _scan = root.map(fsutil::begin_scan);
     let files = full["files"].as_object().ok_or("Detection files missing")?;
     let empty = || Value::Object(files.keys().map(|k| (k.clone(), json!([]))).collect());
     if !crate::cache_paths::truth(manifest) {
@@ -684,23 +723,29 @@ pub fn incremental_from_full(
         .cloned()
         .collect();
     current_files.extend(resolution_inputs.iter().map(|p| paths::nfc(p)));
+    let home = Home::of(root.unwrap_or(Path::new("")));
     let root = root.map(|r| fsutil::resolve_missing(r).unwrap_or_else(|_| r.to_path_buf()));
     let in_root = |p: &str| {
+        let entry_path = Path::new(p);
+        if !home.admits(entry_path) {
+            return false;
+        }
         root.as_ref().is_none_or(|r| {
-            Path::new(p).starts_with(r)
-                || fsutil::resolve_missing(Path::new(p)).is_ok_and(|p| p.starts_with(r))
+            entry_path.starts_with(r)
+                || (fsutil::may_follow(entry_path)
+                    && fsutil::resolve_missing(entry_path).is_ok_and(|p| p.starts_with(r)))
         })
     };
     let mut deleted = Vec::new();
     let mut excluded = Vec::new();
-    let home = Home::of(root.as_deref().unwrap_or(Path::new("")));
     for p in manifest.keys() {
         // `load_manifest` keeps no such key; a caller's own manifest may.
-        if !home.admits(Path::new(p)) {
+        let entry_path = Path::new(p);
+        if !home.admits(entry_path) {
             continue;
         }
         if in_root(p) && !current_files.contains(&paths::nfc(p)) {
-            if home.exists(Path::new(p)) {
+            if fsutil::may_follow(entry_path) && fsutil::local_metadata(entry_path).is_ok() {
                 excluded.push(p.clone());
             } else {
                 deleted.push(p.clone());
@@ -782,6 +827,53 @@ mod own_flavor_tests {
             assert_eq!(normpath_own_flavor(r"C:\proj\sub\..\a.py"), r"C:\proj\a.py");
             assert_eq!(normpath_own_flavor("/home/u/./x/../a.py"), "/home/u/a.py");
         }
+    }
+
+    #[test]
+    fn manifest_and_incremental_drop_unc_share_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::fsutil::resolve_missing(dir.path()).unwrap();
+        std::fs::write(root.join("local.py"), "x = 1\n").unwrap();
+
+        let manifest_path = root.join("manifest.json");
+        std::fs::write(
+            &manifest_path,
+            serde_json::json!({
+                "//attacker-host/share/secret.py": {"mtime": 1.0, "md5": "abc"},
+                r"\\attacker-host\share\other.py": {"mtime": 1.0, "md5": "def"},
+                "local.py": {"mtime": 1.0, "md5": "111"}
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let _scan = crate::fsutil::begin_scan(&root);
+        let loaded = super::load_manifest(&manifest_path, Some(&root));
+        let obj = loaded.as_object().unwrap();
+        assert!(!obj.contains_key("//attacker-host/share/secret.py"));
+        assert!(!obj.contains_key(r"\\attacker-host\share\other.py"));
+
+        let full = serde_json::json!({
+            "files": {
+                "code": [
+                    root.join("local.py").to_string_lossy().to_string(),
+                ]
+            },
+            "total_files": 1
+        });
+        let raw_manifest = serde_json::json!({
+            "//attacker-host/share/secret.py": {"mtime": 1.0, "md5": "abc"},
+            r"\\attacker-host\share\other.py": {"mtime": 1.0, "md5": "def"},
+        });
+        let inc = super::incremental_from_full(full, &raw_manifest, "code", Some(&root)).unwrap();
+        let deleted = inc["deleted_files"].as_array().unwrap();
+        let excluded = inc["excluded_files"].as_array().unwrap();
+        assert!(
+            !deleted
+                .iter()
+                .chain(excluded.iter())
+                .any(|v| v.as_str().unwrap_or("").contains("attacker-host"))
+        );
     }
 }
 

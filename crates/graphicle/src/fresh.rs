@@ -1866,9 +1866,26 @@ pub fn sync_quiet(
     no_graph: bool,
     background: bool,
 ) -> Result<()> {
+    sync_quiet_options(store, session, path, requested, no_graph, background, true)
+}
+
+/// [`sync_quiet`] with explicit control over whether workspace-wide `link`
+/// jobs are drained locally (`drain_links`).
+pub fn sync_quiet_options(
+    store: &Store,
+    session: &Session,
+    path: &Path,
+    requested: Option<&str>,
+    no_graph: bool,
+    background: bool,
+    drain_links: bool,
+) -> Result<()> {
     // The Git hooks name the project folder: one that a pull turned into a
     // link to another machine is not followed to make it canonical.
     refuse_folder_leading_away(path)?;
+    if crate::db::read_only() {
+        return Err(Error::bad(crate::db::READ_ONLY_REFUSAL));
+    }
     let folder = path.canonical()?;
     if !folder.is_dir() {
         return Err(Error::bad("Choose a project folder"));
@@ -1908,7 +1925,7 @@ pub fn sync_quiet(
         }
         return Ok(());
     }
-    local::build_graph(store, session, &repository, false)?;
+    local::build_graph_options(store, session, &repository, false, drain_links)?;
     Ok(())
 }
 
@@ -1999,6 +2016,9 @@ pub fn absorb_own_writes(
     folder: &Path,
     written: &[String],
 ) -> Result<bool> {
+    if crate::db::read_only() {
+        return Err(Error::bad(crate::db::READ_ONLY_REFUSAL));
+    }
     // The record's time comes after the margin a scan re-reads files in.
     std::thread::sleep(Duration::from_nanos(MARGIN_NS as u64 + 5_000_000));
     let check = check_folder(store, session, project, folder)?;
@@ -2042,6 +2062,9 @@ pub fn absorb_own_writes(
 /// with the same snapshot. Only over a record of this snapshot, whose time
 /// is a sync's start, never over a folder's last sync time.
 fn rebaseline(store: &Store, session: &Session, folder: &Path, check: &Check) -> Result<()> {
+    if crate::db::read_only() {
+        return Err(Error::bad(crate::db::READ_ONLY_REFUSAL));
+    }
     let Some(record) = &check.record else {
         return Ok(());
     };

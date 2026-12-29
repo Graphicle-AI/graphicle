@@ -843,12 +843,14 @@ fn write_instructions(
     } else {
         path.to_path_buf()
     };
-    let existed = target.exists();
+    let existed = std::fs::symlink_metadata(&target).is_ok();
     let raw = if existed {
-        match std::fs::read_to_string(&target) {
+        match agent_files::read_no_follow_string_bounded(&target, 4 * 1024 * 1024) {
             Ok(text) => text,
             Err(_) => {
-                return Ok(json!({"file":target,"state":"skipped","reason":"not UTF-8 text"}));
+                return Ok(
+                    json!({"file":target,"state":"skipped","reason":"not UTF-8 text or unreadable"}),
+                );
             }
         }
     } else {
@@ -943,21 +945,22 @@ fn git_hooks_step(
     let mut unwritten = Vec::new();
     for name in git_hooks::HOOKS {
         let path = hooks_dir.join(name);
-        if path.is_symlink() {
-            hooks.push(json!({"hook":name,"file":path,"state":"skipped","reason":"a symlink"}));
+        if agent_files::ensure_within_root(&hooks_dir, &path, false).is_err() {
+            hooks.push(json!({"hook":name,"file":path,"state":"skipped","reason":"a symlink or path outside the hooks folder"}));
             continue;
         }
-        let existed = path.exists();
-        let raw = match existed.then(|| std::fs::read_to_string(&path)) {
-            None => None,
-            Some(Ok(text)) => Some(text),
-            Some(Err(_)) => {
-                hooks.push(
+        let existed = std::fs::symlink_metadata(&path).is_ok();
+        let raw =
+            match existed.then(|| agent_files::read_no_follow_string_bounded(&path, 1024 * 1024)) {
+                None => None,
+                Some(Ok(text)) => Some(text),
+                Some(Err(_)) => {
+                    hooks.push(
                     json!({"hook":name,"file":path,"state":"skipped","reason":"not a text file"}),
                 );
-                continue;
-            }
-        };
+                    continue;
+                }
+            };
         let (text, crlf) = match &raw {
             Some(raw) => {
                 let (text, crlf) = unix(raw);
@@ -1240,7 +1243,7 @@ fn remove_json_entry(
         object.shift_remove(group);
     }
     // Only Graphify's entry leaves the file's text.
-    let original = std::fs::read_to_string(&entry.file).ok();
+    let original = agent_files::read_no_follow_string_bounded(&entry.file, 16 * 1024 * 1024).ok();
     let edited = original
         .as_deref()
         .and_then(|text| crate::json_edit::remove(text, group, &entry.name));
@@ -1273,7 +1276,7 @@ fn remove_codex_entry(
     (folder, project): (&Path, &str),
     entry: &agent_detect::GraphifyEntry,
 ) -> Result<std::result::Result<&'static str, String>> {
-    let Ok(raw) = std::fs::read_to_string(&entry.file) else {
+    let Ok(raw) = agent_files::read_no_follow_string_bounded(&entry.file, 4 * 1024 * 1024) else {
         return Ok(Ok("skipped"));
     };
     let (text, crlf) = unix(&raw);

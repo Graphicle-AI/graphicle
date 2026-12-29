@@ -1,6 +1,6 @@
 "use strict";
 const $ = (q, root = document) => root.querySelector(q);
-const state = {workspace: "", key: "", project: "", projects: [], models: {}, view: "overview", memories: [], filter: "all", sourceOffset: 0, poll: null, dataDir: ""};
+const state = {workspace: "", project: "", projects: [], models: {}, view: "overview", memories: [], filter: "all", sourceOffset: 0, poll: null, dataDir: ""};
 function modelLabel(model) { return model.startsWith("/") ? model.split("/").filter(Boolean).at(-1) : model; }
 function sourceLabel(citation) {
   if (citation.title) return citation.title;
@@ -20,9 +20,9 @@ async function safe(action) {
     if (!$("#welcome").hidden) $("#welcome-error").textContent = error.message;
   }
 }
-async function api(path, body) {
+async function api(path, body, extraHeaders = {}) {
   let response, value;
-  try { response = await fetch(path, {method: body === undefined ? "GET" : "POST", headers: {"Content-Type": "application/json", "X-Graphicle-Request": "1", ...(state.key ? {"X-Workspace-Capability": state.key} : {})}, ...(body === undefined ? {} : {body: JSON.stringify(body)})}); }
+  try { response = await fetch(path, {method: body === undefined ? "GET" : "POST", credentials: "same-origin", headers: {"Content-Type": "application/json", "X-Graphicle-Request": "1", ...extraHeaders}, ...(body === undefined ? {} : {body: JSON.stringify(body)})}); }
   catch { throw new Error("The server cannot be reached. Check your connection, then try again."); }
   // A proxy in front of a server that is away answers without JSON.
   try { value = await response.json(); }
@@ -44,7 +44,13 @@ function field(form, label, name, options = {}) { const wrapper = el("label", la
   input.name = name; input.required = options.required !== false; if (options.value !== undefined) input.value = options.value; if (options.placeholder) input.placeholder = options.placeholder; if (options.multiline) input.rows = options.rows || 5; wrapper.append(input); form.append(wrapper); return input;
 }
 function formDialog(title, submitLabel, fields, action) { const root = dialog(title), form = el("form"); fields(form); const submit = el("button", submitLabel); form.append(submit); root.append(form); form.addEventListener("submit", event => { event.preventDefault(); safe(async () => { submit.disabled = true; try { await action(Object.fromEntries(new FormData(form))); $("#detail-dialog").close(); } finally { submit.disabled = false; } }); }); return root; }
-async function login(workspace, key = "") { state.workspace = workspace; state.key = key; const who = await api(base()); state.role = who.credential_role; state.dataDir = who.local_mcp?.data_dir || ""; state.build = await workspaceCommand("build.info").catch(() => ({edition: "core"})); applyAccess(); applyEdition(); if (key) sessionStorage.setItem("graphicle-session", JSON.stringify({workspace, key})); else sessionStorage.removeItem("graphicle-session"); $("#welcome").hidden = true; $("#application").hidden = false; window.scrollTo(0, 0); $("#workspace-label").textContent = who.name; $("#workspace-avatar").textContent = (Array.from(String(who.name || "").trim())[0] || "A").toUpperCase(); await loadProjects(); state.models = await api(`${base()}/models`); renderModels(); if (state.project) await refresh(); else await showView("overview"); }
+async function exchangeBrowserCookie(workspace, key) {
+  const issued = await api(`/api/workspaces/${encodeURIComponent(workspace)}/browser-session`, {}, {"X-Workspace-Capability": key});
+  const opened = await api("/api/local-session", {ticket: issued.ticket});
+  if (opened.project) state.project = opened.project;
+  return opened.workspace || workspace;
+}
+async function login(workspace) { state.workspace = workspace; const who = await api(base()); state.role = who.credential_role; state.dataDir = who.local_mcp?.data_dir || ""; state.build = await workspaceCommand("build.info").catch(() => ({edition: "core"})); applyAccess(); applyEdition(); sessionStorage.setItem("graphicle-session", JSON.stringify({workspace})); $("#welcome").hidden = true; $("#application").hidden = false; window.scrollTo(0, 0); $("#workspace-label").textContent = who.name; $("#workspace-avatar").textContent = (Array.from(String(who.name || "").trim())[0] || "A").toUpperCase(); await loadProjects(); state.models = await api(`${base()}/models`); renderModels(); if (state.project) await refresh(); else await showView("overview"); }
 async function loadProjects() { state.projects = await api(`${base()}/repositories`); const select = $("#project-select"); select.replaceChildren(); for (const project of state.projects) { const option = el("option", project.name); option.value = project.id; select.append(option); } if (!state.projects.some(p => p.id === state.project)) state.project = state.projects[0]?.id || ""; select.value = state.project; const emptyMessage = can("collect") ? "Create your first project to bring its sources and memory together." : "No project is open to you. Ask your workspace owner for access."; if (!state.project) notice(emptyMessage); else if ($("#notice").textContent === emptyMessage) notice(""); }
 function renderModels() { const available = (state.models.models || []).find(m => m.name === state.models.default_model && m.credentials_available); $("#model-status").textContent = available ? modelLabel(available.model) : "Evidence search ready"; const list = $("#models-list"); list.replaceChildren(); for (const model of state.models.models || []) { const item = row(modelLabel(model.model), model.protocol === "ollama" ? "Local model" : "Configured API model", `${model.input_limit.toLocaleString()} input / ${model.output_limit.toLocaleString()} output tokens per call`); item.actions.append(tag(model.credentials_available ? "ready" : "needs credentials")); list.append(item.node); } if (!list.children.length) list.append(el("p", "No model configured. Source search and agent access work without one.", "muted")); }
 async function refresh() { const selected = state.project; const project = state.projects.find(p => p.id === state.project); $("#project-name").textContent = project?.name || "Your project"; const dataDir = state.dataDir ? `--data-dir ${shellWord(state.dataDir)} ` : ""; $("#mcp-command").textContent = `graphicle ${dataDir}mcp --project ${state.project}`; $("#sync-command").textContent = `graphicle ${dataDir}sync /path/to/project --project ${state.project}`; const status = await command("status"); if (selected !== state.project) return; $("#source-count").textContent = status.evidence_sources; $("#memory-count").textContent = status.memories; $("#start-guide").hidden = status.evidence_sources > 0; await showView(state.view); }
@@ -160,9 +166,9 @@ function symbolPicker(form) {
 function newSource() { formDialog("Add source text", "Add source", form => { field(form, "Source title", "title"); field(form, "Original text", "content", {multiline: true, rows: 10}); field(form, "Source date, if known", "source_timestamp", {required: false, placeholder: "2026-09-22T09:00:00Z"}); }, async values => { const all = await command("connector.list"); let connector = all.connectors.find(c => c.kind === "jsonl" && c.name === "Source notes"); if (!connector) connector = await command("connector.add", {name: "Source notes", kind: "jsonl", config: {acl: {workspace_readers: true, credentials: []}}}); await command("connector.import", {connector_id: connector.id, documents: [{id: crypto.randomUUID(), ...values, source_timestamp: values.source_timestamp || null}], mode: "delta"}); await refresh(); notice("Source added."); }); }
 async function newConnection() { await openConnectionDialog(); }
 
-$("#login-form").addEventListener("submit", event => { event.preventDefault(); safe(() => login($("#workspace-id").value.trim(), $("#access-key").value.trim())); });
-$("#create-form").addEventListener("submit", event => { event.preventDefault(); safe(async () => { const owned = $("#workspace-id").value.trim(), key = $("#access-key").value.trim(); if (!owned || !key) throw new Error("Enter the ID and access key of a workspace you own above. New here? Run graphicle open in a terminal."); let created; state.key = key; try { created = await api("/api/workspaces", {name: $("#workspace-name").value, owner_of: owned}); } finally { state.key = ""; } await login(created.id, created.capability); const root = dialog("Save your workspace access"); root.append(el("p", "Keep this access key somewhere private. It is needed to reopen this local workspace or connect the CLI."), el("pre", `Workspace: ${created.id}\nAccess key: ${created.capability}`)); root.append(button("I’ve saved it", () => { $("#detail-dialog").close(); newProject(); })); }); });
-$("#sign-out").addEventListener("click", () => safe(async () => { if (typeof teamSignOut === "function") await teamSignOut(); sessionStorage.removeItem("graphicle-session"); if (state.poll) clearTimeout(state.poll); location.reload(); }));
+$("#login-form").addEventListener("submit", event => { event.preventDefault(); safe(async () => { const workspace = $("#workspace-id").value.trim(), key = $("#access-key").value.trim(); $("#access-key").value = ""; const ws = await exchangeBrowserCookie(workspace, key); await login(ws); }); });
+$("#create-form").addEventListener("submit", event => { event.preventDefault(); safe(async () => { const owned = $("#workspace-id").value.trim(), key = $("#access-key").value.trim(); if (!owned || !key) throw new Error("Enter the ID and access key of a workspace you own above. New here? Run graphicle open in a terminal."); const created = await api("/api/workspaces", {name: $("#workspace-name").value, owner_of: owned}, {"X-Workspace-Capability": key}); $("#access-key").value = ""; const ws = await exchangeBrowserCookie(created.id, created.capability); await login(ws); const root = dialog("Save your workspace access"); root.append(el("p", "Keep this access key somewhere private. It is needed to reopen this local workspace or connect the CLI."), el("pre", `Workspace: ${created.id}\nAccess key: ${created.capability}`)); root.append(button("I’ve saved it", () => { $("#detail-dialog").close(); newProject(); })); }); });
+$("#sign-out").addEventListener("click", () => safe(async () => { await api("/api/local-session/logout", {}).catch(() => {}); if (typeof teamSignOut === "function") await teamSignOut(); sessionStorage.removeItem("graphicle-session"); if (state.poll) clearTimeout(state.poll); location.reload(); }));
 $("#project-select").addEventListener("change", () => safe(async () => { if (state.poll) clearTimeout(state.poll); state.poll = null; state.project = $("#project-select").value; resetProjectViews(); await refresh(); }));
 document.querySelectorAll("nav button").forEach(node => node.addEventListener("click", () => safe(() => showView(node.dataset.view))));
 $("#ask-search").addEventListener("click", () => $("#question").focus());
@@ -189,11 +195,11 @@ async function restoreSession() {
       history.replaceState(null, "", "/");
       const session = await api("/api/local-session", {ticket: params.get("session")});
       state.project = session.project || "";
-      await login(session.workspace, session.capability);
+      await login(session.workspace);
       return;
     }
     const saved = sessionStorage.getItem("graphicle-session");
-    if (saved) { const session = JSON.parse(saved); try { await login(session.workspace, session.key); return; } catch { sessionStorage.removeItem("graphicle-session"); state.key = ""; } }
+    if (saved) { const session = JSON.parse(saved); try { if (session?.workspace) { await login(session.workspace); return; } } catch (err) { if (err?.status === 401 || err?.status === 403 || !err?.status) sessionStorage.removeItem("graphicle-session"); else throw err; } }
     // A browser session from an installed team sign-in (/extensions.js).
     const session = typeof teamSession === "function" ? await teamSession() : null;
     if (session?.workspace) await login(session.workspace);

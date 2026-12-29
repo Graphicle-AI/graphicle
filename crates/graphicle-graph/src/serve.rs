@@ -32,6 +32,9 @@ fn checked_graph_path(path: &Path) -> Result<PathBuf> {
     if path.extension().and_then(|s| s.to_str()) != Some("json") {
         return Err(format!("Graph path must be a .json file, got: {}", path.display()).into());
     }
+    if !crate::fsutil::may_follow(&path) {
+        return Err(format!("Refusing unsafe graph path: {}", path.display()).into());
+    }
     if !path.exists() {
         return Err(format!("Graph file not found: {}", path.display()).into());
     }
@@ -40,7 +43,8 @@ fn checked_graph_path(path: &Path) -> Result<PathBuf> {
 }
 /// `load_graph` without the learning overlay: everything read from graph.json.
 fn read_graph_file(path: &Path) -> Result<Graph> {
-    let b = fs::read(path).map_err(crate::Error::from)?;
+    let b = crate::fsutil::read_local_bounded(path, security::own_graph_read_limit(path)?)
+        .map_err(crate::Error::from)?;
     let mut data = serde_json::from_slice::<Value>(&b).map_err(|e| {
         format!(
             "graph.json is corrupted ({e}). Re-run {} to rebuild.",
@@ -876,6 +880,9 @@ pub struct Server {
     pub cache: GraphContextCache,
     /// `serve --watch`: the default graph is served from memory and kept current.
     pub live: Option<Arc<crate::serve_live::LiveGraph>>,
+    /// Projects the operator named beforehand. Any project on this computer is
+    /// served, named here or not.
+    pub allowed_projects: Vec<PathBuf>,
 }
 impl Server {
     pub fn new(path: &Path) -> Self {
@@ -886,6 +893,7 @@ impl Server {
             default_graph,
             cache,
             live: None,
+            allowed_projects: Vec::new(),
         }
     }
     /// A server whose default graph is the resident, self-updating `live` graph.
@@ -894,7 +902,12 @@ impl Server {
             default_graph: live.graph_path().to_path_buf(),
             cache: GraphContextCache::new(max_contexts()),
             live: Some(live),
+            allowed_projects: Vec::new(),
         }
+    }
+    pub fn with_allowed_projects(mut self, projects: impl IntoIterator<Item = PathBuf>) -> Self {
+        self.allowed_projects = projects.into_iter().collect();
+        self
     }
     pub fn select(&self, project: Option<&str>) -> Result<(PathBuf, Arc<GraphContext>)> {
         let project = project.filter(|s| !s.is_empty());

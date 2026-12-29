@@ -277,12 +277,21 @@ pub(crate) fn recorded_root(out: &Path) -> RecordedRoot {
     }
 }
 
-/// [`recorded_root`] when it is a folder that may be looked at.
+/// The absolute folder `out`'s `.graphicle_root` names, resolved, when it is
+/// there and may be looked at. The marker of an output folder the user keeps
+/// outside the project names the project this way.
 pub(crate) fn root_marker(out: &Path) -> Option<PathBuf> {
-    match recorded_root(out) {
-        RecordedRoot::Folder(root) => Some(root),
-        _ => None,
+    let home = Home::of(out);
+    let marker = out.join(".graphicle_root");
+    if !home.may_follow(&marker) {
+        return None;
     }
+    let root = PathBuf::from(crate::cli_commands::root_marker_text(&marker)?);
+    if !root.is_absolute() || !home.admits(&root) {
+        return None;
+    }
+    let resolved = fsutil::resolve_missing(&root).ok()?;
+    home.is_dir(&resolved).then_some(resolved)
 }
 
 /// An error when the graph file `graph` leads to another machine: the file

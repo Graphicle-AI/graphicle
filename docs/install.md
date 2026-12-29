@@ -303,7 +303,8 @@ every case in which Graphicle contacts the network.
    It removes Graphicle's agent entries, capture hooks, instruction sections
    and Git-hook lines everywhere, then tells you how to remove the programs.
    `graphicle uninstall --purge` also deletes the data folder, after you
-   confirm.
+   confirm. A store in PostgreSQL stays on its server unless you add
+   `--drop-schema`; the report names its schema.
 2. If you installed them, remove the graph's skills and rules with
    `graphicle graph uninstall`, and its Git hooks with
    `graphicle graph hook uninstall` in each repository.

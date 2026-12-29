@@ -33,6 +33,8 @@ struct Mock {
     cut: Arc<AtomicBool>,
     /// Replies carry no usage, as from a server that reports none.
     no_usage: Arc<AtomicBool>,
+    /// Corrected texts are worded differently.
+    reworded: Arc<AtomicBool>,
 }
 
 /// The first `path:line` the text gives after `marker`.
@@ -96,7 +98,13 @@ async fn responses(State(mock): State<Mock>, Json(request): Json<Value>) -> impl
         request["instructions"].as_str().unwrap_or(""),
         request["input"].as_str().unwrap_or("")
     );
-    let text = reply_for(&request).to_string();
+    let mut text = reply_for(&request).to_string();
+    if mock.reworded.load(Ordering::SeqCst) {
+        text = text.replace(
+            "which lowercases names and values",
+            "which puts names and values in lower case",
+        );
+    }
     let article = request["instructions"]
         .as_str()
         .unwrap_or("")
@@ -141,7 +149,7 @@ fn identity(command: &mut Command) -> &mut Command {
         .env("GIT_COMMITTER_EMAIL", "fixture@example.com")
 }
 
-fn graphicle(dir: &Path, cwd: &Path, args: &[String]) -> Output {
+fn graphicle(dir: &Path, cwd: &Path, args: &[String], out: Option<&str>) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_graphicle"));
     crate::child_env::home(&mut command, dir)
         .current_dir(cwd)
@@ -153,6 +161,9 @@ fn graphicle(dir: &Path, cwd: &Path, args: &[String]) -> Output {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if let Some(out) = out {
+        command.env("GRAPHICLE_OUT", out);
+    }
     identity(&mut command);
     crate::fork_guard::spawn(&mut command)
         .unwrap()
@@ -161,9 +172,15 @@ fn graphicle(dir: &Path, cwd: &Path, args: &[String]) -> Output {
 }
 
 async fn run(root: &Path, cwd: &Path, args: &[&str]) -> Output {
+    run_with_out(root, cwd, args, None).await
+}
+
+/// [`run`] with `GRAPHICLE_OUT` set to `out`.
+async fn run_with_out(root: &Path, cwd: &Path, args: &[&str], out: Option<&str>) -> Output {
+    let out = out.map(str::to_string);
     let (root, cwd) = (root.to_path_buf(), cwd.to_path_buf());
     let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
-    tokio::task::spawn_blocking(move || graphicle(&root, &cwd, &args))
+    tokio::task::spawn_blocking(move || graphicle(&root, &cwd, &args, out.as_deref()))
         .await
         .unwrap()
 }
@@ -458,10 +475,62 @@ async fn the_wiki_is_written_kept_current_and_checked() {
         .find(|item| item["kind"] == "memory")
         .unwrap_or_else(|| panic!("{pass}"));
     assert_eq!(memory["verdict"], "outdated", "{pass}");
-    assert_eq!(memory["proposal"]["status"], "proposed", "{pass}");
-    assert!(memory["proposal"]["memory_id"].is_string(), "{pass}");
+    assert_eq!(memory["proposal"]["status"], "not_proposed", "{pass}");
     // Its citation is a line the request showed.
     assert_eq!(memory["citations"], json!(["wire/parse.py:1"]), "{pass}");
+
+    let proposed = printed(
+        &run(
+            root,
+            &project,
+            &["wiki", "check", "--json", "--propose", "--max-cost", "5"],
+        )
+        .await,
+    );
+    let proposed_pass = &proposed["model_pass"];
+    let proposed_memory = proposed_pass["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["kind"] == "memory")
+        .unwrap_or_else(|| panic!("{proposed_pass}"));
+    assert_eq!(proposed_memory["verdict"], "outdated", "{proposed_pass}");
+    assert_eq!(
+        proposed_memory["proposal"]["status"], "proposed",
+        "{proposed_pass}"
+    );
+    assert!(
+        proposed_memory["proposal"]["memory_id"].is_string(),
+        "{proposed_pass}"
+    );
+    assert_eq!(
+        proposed_memory["citations"],
+        json!(["wire/parse.py:1"]),
+        "{proposed_pass}"
+    );
+
+    // The same finding in other words, over the same sources: the first
+    // draft stands, and the report says so.
+    mock.reworded.store(true, Ordering::SeqCst);
+    let again = printed(
+        &run(
+            root,
+            &project,
+            &["wiki", "check", "--json", "--propose", "--max-cost", "5"],
+        )
+        .await,
+    );
+    mock.reworded.store(false, Ordering::SeqCst);
+    let again_memory = again["model_pass"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["kind"] == "memory")
+        .unwrap_or_else(|| panic!("{again}"));
+    assert_eq!(
+        again_memory["proposal"]["status"], "already_proposed",
+        "{again}"
+    );
 
     // A cap below one call's worst case sends nothing.
     let sent = calls();
@@ -1018,4 +1087,61 @@ async fn a_namespaced_key_cannot_name_the_wiki_folder() {
         );
         assert!(!shared.exists(), "{args:?}");
     }
+}
+
+/// The wiki goes to the output folder `GRAPHICLE_OUT` names, as the engine's
+/// files do: an absolute one, and one beside the project.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_wiki_follows_an_output_folder_outside_the_project() {
+    let mock = Mock::default();
+    let (url, server) = serve(mock.clone()).await;
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    models(root, &url);
+    let project = repository(root);
+    let synced = run(root, &project, &["sync", project.to_str().unwrap()]).await;
+    assert!(synced.status.success());
+    let absolute = root.join("elsewhere");
+    let build = ["wiki", "build", "--json", "--max-cost", "5"];
+    let check = ["wiki", "check", "--no-model", "--json"];
+    for (out, folder) in [
+        (absolute.to_str().unwrap(), absolute.clone()),
+        ("../beside", root.join("beside")),
+    ] {
+        let built = printed(&run_with_out(root, &project, &build, Some(out)).await);
+        assert_eq!(built["result"], "done", "{built}");
+        assert!(folder.join("wiki/written/index.md").is_file(), "{built}");
+        // Read back from there, now that the folder exists.
+        printed(&run_with_out(root, &project, &check, Some(out)).await);
+    }
+    assert!(!project.join(".graphicle/wiki/written").exists());
+    server.abort();
+}
+
+/// Git runs only an executable hook: `hook on` makes an existing one
+/// executable, and keeps its text.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hook_on_makes_an_existing_hook_executable() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    models(root, "http://127.0.0.1:9/v1");
+    let project = repository(root);
+    let synced = run(root, &project, &["sync", project.to_str().unwrap()]).await;
+    assert!(synced.status.success());
+    let hook = project.join(".git/hooks/post-commit");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(&hook, "#!/bin/sh\necho committed\n").unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let on = run(root, &project, &["wiki", "hook", "on"]).await;
+    assert!(
+        on.status.success(),
+        "{}",
+        String::from_utf8_lossy(&on.stderr)
+    );
+    let mode = std::fs::metadata(&hook).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o755);
+    let text = std::fs::read_to_string(&hook).unwrap();
+    assert!(text.contains("echo committed"), "{text}");
 }

@@ -3,7 +3,9 @@
 //! Changes: explicit scope invalidation, byte admission, no background worker.
 use crate::{Result, text};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, hash_map::DefaultHasher};
+use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -106,24 +108,252 @@ pub struct Features {
     pub words: Words,
     pub length: usize,
 }
-struct Entry {
-    value: Arc<Features>,
+
+const SHARDS: usize = 64;
+
+struct Entry<V> {
+    value: Arc<V>,
     bytes: usize,
     tick: u64,
     at: Instant,
 }
-#[derive(Default)]
-struct Cache {
-    entries: HashMap<(String, String), Entry>,
-    order: BTreeMap<u64, (String, String)>,
+
+struct Shard<K, V> {
+    entries: HashMap<Arc<K>, Entry<V>>,
+    order: BTreeMap<u64, Arc<K>>,
     bytes: usize,
     tick: u64,
-    hits: u64,
-    misses: u64,
 }
-fn cache() -> &'static Mutex<Cache> {
-    static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(Cache::default()))
+
+impl<K, V> Default for Shard<K, V> {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: BTreeMap::new(),
+            bytes: 0,
+            tick: 0,
+        }
+    }
+}
+
+struct ShardedCache<K, V> {
+    shards: [Mutex<Shard<K, V>>; SHARDS],
+    entries: AtomicUsize,
+    bytes: AtomicUsize,
+    hits: AtomicU64,
+    misses: AtomicU64,
+    max_entries: usize,
+    max_bytes: usize,
+    unavailable: &'static str,
+}
+
+fn try_reserve_entry(counter: &AtomicUsize, max: usize) -> bool {
+    let mut cur = counter.load(Ordering::Acquire);
+    loop {
+        if cur >= max {
+            return false;
+        }
+        match counter.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return true,
+            Err(next) => cur = next,
+        }
+    }
+}
+
+fn try_reserve_bytes(counter: &AtomicUsize, add: usize, max: usize) -> bool {
+    let mut cur = counter.load(Ordering::Acquire);
+    loop {
+        if cur.saturating_add(add) > max {
+            return false;
+        }
+        match counter.compare_exchange_weak(cur, cur + add, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return true,
+            Err(next) => cur = next,
+        }
+    }
+}
+
+impl<K: Eq + Hash, V> ShardedCache<K, V> {
+    fn new(max_entries: usize, max_bytes: usize, unavailable: &'static str) -> Self {
+        Self {
+            shards: std::array::from_fn(|_| Mutex::new(Shard::default())),
+            entries: AtomicUsize::new(0),
+            bytes: AtomicUsize::new(0),
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+            max_entries,
+            max_bytes,
+            unavailable,
+        }
+    }
+
+    fn shard_index(&self, key: &K) -> usize {
+        let mut hasher = DefaultHasher::new();
+        key.hash(&mut hasher);
+        (hasher.finish() as usize) & (SHARDS - 1)
+    }
+
+    fn remove_from_shard(&self, shard: &mut Shard<K, V>, key: &K) {
+        if let Some(old) = shard.entries.remove(key) {
+            shard.bytes = shard.bytes.saturating_sub(old.bytes);
+            shard.order.remove(&old.tick);
+            self.entries.fetch_sub(1, Ordering::AcqRel);
+            self.bytes.fetch_sub(old.bytes, Ordering::AcqRel);
+        }
+    }
+
+    fn evict_one_in_shard(&self, shard: &mut Shard<K, V>) -> bool {
+        let Some((&oldest, key)) = shard.order.first_key_value() else {
+            return false;
+        };
+        let evictable = shard
+            .entries
+            .get(key.as_ref())
+            .is_none_or(|e| e.at.elapsed() >= PROTECT);
+        if !evictable {
+            return false;
+        }
+        if let Some(key) = shard.order.remove(&oldest)
+            && let Some(entry) = shard.entries.remove(key.as_ref())
+        {
+            shard.bytes = shard.bytes.saturating_sub(entry.bytes);
+            self.entries.fetch_sub(1, Ordering::AcqRel);
+            self.bytes.fetch_sub(entry.bytes, Ordering::AcqRel);
+        }
+        true
+    }
+
+    fn needs_eviction(&self, bytes: usize) -> bool {
+        self.entries.load(Ordering::Acquire) >= self.max_entries
+            || self.bytes.load(Ordering::Acquire).saturating_add(bytes) > self.max_bytes
+    }
+
+    fn reserve_room(&self, bytes: usize) -> bool {
+        if !try_reserve_entry(&self.entries, self.max_entries) {
+            return false;
+        }
+        if !try_reserve_bytes(&self.bytes, bytes, self.max_bytes) {
+            self.entries.fetch_sub(1, Ordering::AcqRel);
+            return false;
+        }
+        true
+    }
+
+    fn lookup(&self, key: &K) -> Result<Option<Arc<V>>> {
+        let idx = self.shard_index(key);
+        let mut shard = self.shards[idx].lock().map_err(|_| self.unavailable)?;
+        shard.tick += 1;
+        let tick = shard.tick;
+        if let Some(entry) = shard.entries.get_mut(key)
+            && entry.at.elapsed() < TTL
+        {
+            let previous = entry.tick;
+            entry.tick = tick;
+            entry.at = Instant::now();
+            let value = entry.value.clone();
+            if let Some(arc_key) = shard.order.remove(&previous) {
+                shard.order.insert(tick, arc_key);
+            }
+            self.hits.fetch_add(1, Ordering::Relaxed);
+            return Ok(Some(value));
+        }
+        self.remove_from_shard(&mut shard, key);
+        self.misses.fetch_add(1, Ordering::Relaxed);
+        Ok(None)
+    }
+
+    fn store(&self, key: K, value: Arc<V>, bytes: usize) -> Result<Arc<V>> {
+        if bytes > self.max_bytes {
+            return Ok(value);
+        }
+        let idx = self.shard_index(&key);
+        let mut reserved = false;
+        {
+            let mut shard = self.shards[idx].lock().map_err(|_| self.unavailable)?;
+            self.remove_from_shard(&mut shard, &key);
+            while self.needs_eviction(bytes) {
+                if !self.evict_one_in_shard(&mut shard) {
+                    break;
+                }
+            }
+            if self.reserve_room(bytes) {
+                Self::insert_into_shard(&mut shard, key, value.clone(), bytes);
+                return Ok(value);
+            }
+        }
+        // Local shard is full of protected entries; probe other shards one at a
+        // time (never holding two shard locks) to evict unprotected entries.
+        for offset in 1..SHARDS {
+            let probe = (idx + offset) & (SHARDS - 1);
+            let mut shard = self.shards[probe].lock().map_err(|_| self.unavailable)?;
+            while self.needs_eviction(bytes) {
+                if !self.evict_one_in_shard(&mut shard) {
+                    break;
+                }
+            }
+            drop(shard);
+            if self.reserve_room(bytes) {
+                reserved = true;
+                break;
+            }
+        }
+        if !reserved {
+            return Ok(value);
+        }
+        let mut shard = self.shards[idx].lock().map_err(|_| self.unavailable)?;
+        self.remove_from_shard(&mut shard, &key);
+        Self::insert_into_shard(&mut shard, key, value.clone(), bytes);
+        Ok(value)
+    }
+
+    fn insert_into_shard(shard: &mut Shard<K, V>, key: K, value: Arc<V>, bytes: usize) {
+        shard.tick += 1;
+        let tick = shard.tick;
+        let arc_key = Arc::new(key);
+        shard.order.insert(tick, arc_key.clone());
+        shard.entries.insert(
+            arc_key,
+            Entry {
+                value,
+                bytes,
+                tick,
+                at: Instant::now(),
+            },
+        );
+        shard.bytes += bytes;
+    }
+
+    fn clear_matching(&self, matches: impl Fn(&K) -> bool) -> Result<()> {
+        for mutex in &self.shards {
+            let mut shard = mutex.lock().map_err(|_| self.unavailable)?;
+            let mut removed_entries = 0usize;
+            let mut removed_bytes = 0usize;
+            shard.entries.retain(|k, v| {
+                if matches(k.as_ref()) {
+                    removed_entries += 1;
+                    removed_bytes += v.bytes;
+                    false
+                } else {
+                    true
+                }
+            });
+            if removed_entries > 0 {
+                shard.order.retain(|_, k| !matches(k.as_ref()));
+                shard.bytes = shard.bytes.saturating_sub(removed_bytes);
+                self.entries.fetch_sub(removed_entries, Ordering::AcqRel);
+                self.bytes.fetch_sub(removed_bytes, Ordering::AcqRel);
+            }
+        }
+        Ok(())
+    }
+}
+
+type FeatureKey = (String, String);
+
+fn cache() -> &'static ShardedCache<FeatureKey, Features> {
+    static CACHE: OnceLock<ShardedCache<FeatureKey, Features>> = OnceLock::new();
+    CACHE
+        .get_or_init(|| ShardedCache::new(MAX_ENTRIES, MAX_BYTES, "Feature cache lock unavailable"))
 }
 /// Holds the features of the whole bounded recall catalogue (20,000 passages
 /// of a few kilobytes plus reviewed memories) so repeated queries in one
@@ -143,11 +373,17 @@ const TTL: Duration = Duration::from_secs(1800);
 const PROTECT: Duration = Duration::from_secs(120);
 
 pub fn features(scope: &str, content: &str) -> Result<Arc<Features>> {
-    let key = (scope.to_owned(), text::sha256(content.as_bytes()));
-    if let Some(value) = lookup(&key)? {
+    let digest = text::sha256(content.as_bytes());
+    features_with_digest(scope, &digest, content)
+}
+fn features_with_digest(scope: &str, digest: &str, content: &str) -> Result<Arc<Features>> {
+    let key = (scope.to_owned(), digest.to_owned());
+    if let Some(value) = cache().lookup(&key)? {
         return Ok(value);
     }
-    store(key, features_of(content))
+    let computed = features_of(content);
+    let bytes = computed.words.bytes() + 2 * key.0.len() + 2 * key.1.len() + 160;
+    cache().store(key, Arc::new(computed), bytes)
 }
 /// The features [`features`] computes, without the cache: the word counts of
 /// [`text::words`] and their number. A passage index reads each text once.
@@ -178,119 +414,31 @@ pub fn stemmed_features(
     content: &str,
     stemmer: &mut crate::stem::Stemmer,
 ) -> Result<Arc<Features>> {
-    let key = (
-        scope.to_owned(),
-        format!("{}:porter", text::sha256(content.as_bytes())),
-    );
-    if let Some(value) = lookup(&key)? {
+    let digest = text::sha256(content.as_bytes());
+    let key = (scope.to_owned(), format!("{digest}:porter"));
+    if let Some(value) = cache().lookup(&key)? {
         return Ok(value);
     }
-    let plain = features(scope, content)?;
+    let plain = features_with_digest(scope, &digest, content)?;
     let words = plain.words.map(|w| stemmer.stem(w));
-    store(
-        key,
-        Features {
-            words,
-            length: plain.length,
-        },
-    )
-}
-/// A live cached value, refreshed as most recently used; a miss is counted.
-fn lookup(key: &(String, String)) -> Result<Option<Arc<Features>>> {
-    let mut state = cache()
-        .lock()
-        .map_err(|_| "Feature cache lock unavailable")?;
-    state.tick += 1;
-    let tick = state.tick;
-    if let Some(entry) = state.entries.get_mut(key)
-        && entry.at.elapsed() < TTL
-    {
-        let previous = entry.tick;
-        entry.tick = tick;
-        entry.at = Instant::now();
-        let value = entry.value.clone();
-        state.order.remove(&previous);
-        state.order.insert(tick, key.clone());
-        state.hits += 1;
-        return Ok(Some(value));
-    }
-    if let Some(old) = state.entries.remove(key) {
-        state.bytes -= old.bytes;
-        state.order.remove(&old.tick);
-    }
-    state.misses += 1;
-    Ok(None)
-}
-fn store(key: (String, String), features: Features) -> Result<Arc<Features>> {
-    let mut state = cache()
-        .lock()
-        .map_err(|_| "Feature cache lock unavailable")?;
-    // Another caller may have stored the same content meanwhile.
-    if let Some(old) = state.entries.remove(&key) {
-        state.bytes -= old.bytes;
-        state.order.remove(&old.tick);
-    }
-    state.tick += 1;
-    let tick = state.tick;
-    let bytes = features.words.bytes() + 2 * key.0.len() + 2 * key.1.len() + 160;
-    let value = Arc::new(features);
-    if bytes <= MAX_BYTES {
-        while state.bytes + bytes > MAX_BYTES || state.entries.len() >= MAX_ENTRIES {
-            let Some((&oldest, key)) = state.order.first_key_value() else {
-                break;
-            };
-            if state
-                .entries
-                .get(key)
-                .is_some_and(|e| e.at.elapsed() < PROTECT)
-            {
-                // Every remaining entry was used more recently still.
-                return Ok(value);
-            }
-            let key = state.order.remove(&oldest).unwrap();
-            if let Some(entry) = state.entries.remove(&key) {
-                state.bytes -= entry.bytes;
-            }
-        }
-        state.bytes += bytes;
-        state.order.insert(tick, key.clone());
-        state.entries.insert(
-            key,
-            Entry {
-                value: value.clone(),
-                bytes,
-                tick,
-                at: Instant::now(),
-            },
-        );
-    }
-    Ok(value)
+    let computed = Features {
+        words,
+        length: plain.length,
+    };
+    let bytes = computed.words.bytes() + 2 * key.0.len() + 2 * key.1.len() + 160;
+    cache().store(key, Arc::new(computed), bytes)
 }
 pub fn clear(scope: &str) -> Result<()> {
-    let mut state = cache()
-        .lock()
-        .map_err(|_| "Feature cache lock unavailable")?;
-    state.entries.retain(|(s, _), _| s != scope);
-    state.order.retain(|_, (s, _)| s.as_str() != scope);
-    state.bytes = state.entries.values().map(|e| e.bytes).sum();
-    let mut layouts = layout_cache()
-        .lock()
-        .map_err(|_| "Layout cache lock unavailable")?;
-    layouts.entries.retain(|(s, _, _, _), _| s != scope);
-    layouts.order.retain(|_, (s, _, _, _)| s.as_str() != scope);
-    layouts.bytes = layouts.entries.values().map(|e| e.bytes).sum();
+    cache().clear_matching(|(s, _)| s == scope)?;
+    layout_cache().clear_matching(|(s, _, _, _)| s == scope)?;
     Ok(())
 }
 pub fn stats() -> Result<Value> {
-    let s = cache()
-        .lock()
-        .map_err(|_| "Feature cache lock unavailable")?;
-    let l = layout_cache()
-        .lock()
-        .map_err(|_| "Layout cache lock unavailable")?;
+    let s = cache();
+    let l = layout_cache();
     Ok(
-        json!({"entries":s.entries.len(),"bytes":s.bytes,"max_bytes":MAX_BYTES,"max_entries":MAX_ENTRIES,"hits":s.hits,"misses":s.misses,
-        "layouts":{"entries":l.entries.len(),"bytes":l.bytes,"max_bytes":LAYOUT_BYTES,"max_entries":LAYOUT_ENTRIES,"hits":l.hits,"misses":l.misses},"persistent":false}),
+        json!({"entries":s.entries.load(Ordering::Acquire),"bytes":s.bytes.load(Ordering::Acquire),"max_bytes":MAX_BYTES,"max_entries":MAX_ENTRIES,"hits":s.hits.load(Ordering::Relaxed),"misses":s.misses.load(Ordering::Relaxed),
+        "layouts":{"entries":l.entries.load(Ordering::Acquire),"bytes":l.bytes.load(Ordering::Acquire),"max_bytes":LAYOUT_BYTES,"max_entries":LAYOUT_ENTRIES,"hits":l.hits.load(Ordering::Relaxed),"misses":l.misses.load(Ordering::Relaxed)},"persistent":false}),
     )
 }
 
@@ -301,29 +449,20 @@ pub struct Span {
     pub line: usize,
     pub end_line: usize,
 }
-struct LayoutEntry {
-    value: Arc<Vec<Span>>,
-    bytes: usize,
-    tick: u64,
-    at: Instant,
-}
 type LayoutKey = (String, String, usize, usize);
-#[derive(Default)]
-struct LayoutCache {
-    entries: HashMap<LayoutKey, LayoutEntry>,
-    order: BTreeMap<u64, LayoutKey>,
-    bytes: usize,
-    tick: u64,
-    hits: u64,
-    misses: u64,
-}
 const LAYOUT_BYTES: usize = 32 * 1024 * 1024;
 /// Two chunk settings over the largest passage catalogue: every document
 /// that fills `max_passages` has a layout, and jobs chunk with other settings.
 const LAYOUT_ENTRIES: usize = 2 * crate::ingest::MAX_PASSAGES;
-fn layout_cache() -> &'static Mutex<LayoutCache> {
-    static CACHE: OnceLock<Mutex<LayoutCache>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(LayoutCache::default()))
+fn layout_cache() -> &'static ShardedCache<LayoutKey, Vec<Span>> {
+    static CACHE: OnceLock<ShardedCache<LayoutKey, Vec<Span>>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        ShardedCache::new(
+            LAYOUT_ENTRIES,
+            LAYOUT_BYTES,
+            "Layout cache lock unavailable",
+        )
+    })
 }
 pub fn layout(
     scope: &str,
@@ -333,74 +472,14 @@ pub fn layout(
     build: impl FnOnce() -> Result<Vec<Span>>,
 ) -> Result<Arc<Vec<Span>>> {
     let key = (scope.to_owned(), sha.to_owned(), characters, tokens);
-    {
-        let mut state = layout_cache()
-            .lock()
-            .map_err(|_| "Layout cache lock unavailable")?;
-        state.tick += 1;
-        let tick = state.tick;
-        if let Some(entry) = state.entries.get_mut(&key)
-            && entry.at.elapsed() < TTL
-        {
-            let previous = entry.tick;
-            entry.tick = tick;
-            entry.at = Instant::now();
-            let value = entry.value.clone();
-            state.order.remove(&previous);
-            state.order.insert(tick, key);
-            state.hits += 1;
-            return Ok(value);
-        }
-        if let Some(old) = state.entries.remove(&key) {
-            state.bytes -= old.bytes;
-            state.order.remove(&old.tick);
-        }
-        state.misses += 1;
+    if let Some(value) = layout_cache().lookup(&key)? {
+        return Ok(value);
     }
     // Built without the lock, so documents are laid out side by side
     // (`ingest::chunks`); a layout depends only on the content and settings.
     let value = Arc::new(build()?);
-    let mut state = layout_cache()
-        .lock()
-        .map_err(|_| "Layout cache lock unavailable")?;
-    // Another caller may have stored the same layout meanwhile.
-    if let Some(old) = state.entries.remove(&key) {
-        state.bytes -= old.bytes;
-        state.order.remove(&old.tick);
-    }
-    state.tick += 1;
-    let tick = state.tick;
     let bytes = value.len() * std::mem::size_of::<Span>() + 2 * scope.len() + 2 * sha.len() + 384;
-    if bytes <= LAYOUT_BYTES {
-        while state.bytes + bytes > LAYOUT_BYTES || state.entries.len() >= LAYOUT_ENTRIES {
-            let Some((&oldest, key)) = state.order.first_key_value() else {
-                break;
-            };
-            if state
-                .entries
-                .get(key)
-                .is_some_and(|e| e.at.elapsed() < PROTECT)
-            {
-                return Ok(value);
-            }
-            let key = state.order.remove(&oldest).unwrap();
-            if let Some(entry) = state.entries.remove(&key) {
-                state.bytes -= entry.bytes;
-            }
-        }
-        state.order.insert(tick, key.clone());
-        state.entries.insert(
-            key,
-            LayoutEntry {
-                value: value.clone(),
-                bytes,
-                tick,
-                at: Instant::now(),
-            },
-        );
-        state.bytes += bytes;
-    }
-    Ok(value)
+    layout_cache().store(key, value, bytes)
 }
 
 /// Most threads [`par_map`] uses, the caller's included. A command-line

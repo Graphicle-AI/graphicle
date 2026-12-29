@@ -743,6 +743,12 @@ fn numeric(raw: &[u8]) -> std::result::Result<Value, Box<dyn std::error::Error +
     if sign == 0xC000 {
         return Ok(Value::Real(f64::NAN));
     }
+    if sign == 0xD000 {
+        return Ok(Value::Real(f64::INFINITY));
+    }
+    if sign == 0xF000 {
+        return Ok(Value::Real(f64::NEG_INFINITY));
+    }
     let mut integer: Option<i128> = Some(0);
     let mut real = 0f64;
     for i in 0..digits {
@@ -873,39 +879,239 @@ pub use crate::params;
 // ---------------------------------------------------------------------------
 // SQL
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SqlSpanKind {
+    Plain,
+    Quoted,
+    QuotedIdent,
+    Comment,
+    DollarQuoted,
+}
+
+fn is_ident_continue(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
+}
+
+fn walk_sql(sql: &str, mut f: impl FnMut(SqlSpanKind, usize, &str) -> bool) {
+    let bytes = sql.as_bytes();
+    let mut i = 0usize;
+    let mut plain_start = 0usize;
+
+    let flush_plain = |start: &mut usize,
+                       end: usize,
+                       f: &mut dyn FnMut(SqlSpanKind, usize, &str) -> bool|
+     -> bool {
+        if end > *start && !f(SqlSpanKind::Plain, *start, &sql[*start..end]) {
+            return false;
+        }
+        *start = end;
+        true
+    };
+
+    while i < bytes.len() {
+        let prev = i.checked_sub(1).map(|idx| bytes[idx]);
+        match bytes[i] {
+            // PostgreSQL C-escape string: E'...' or e'...'
+            b'E' | b'e'
+                if bytes.get(i + 1) == Some(&b'\'') && !prev.is_some_and(is_ident_continue) =>
+            {
+                if !flush_plain(&mut plain_start, i, &mut f) {
+                    return;
+                }
+                let start = i;
+                i += 2;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        if let Some(next) = sql[i + 1..].chars().next() {
+                            i += 1 + next.len_utf8();
+                        } else {
+                            i += 1;
+                        }
+                    } else if bytes[i] == b'\'' {
+                        if bytes.get(i + 1) == Some(&b'\'') {
+                            i += 2;
+                        } else {
+                            i += 1;
+                            break;
+                        }
+                    } else if let Some(ch) = sql[i..].chars().next() {
+                        i += ch.len_utf8();
+                    } else {
+                        i += 1;
+                    }
+                }
+                if !f(SqlSpanKind::Quoted, start, &sql[start..i]) {
+                    return;
+                }
+                plain_start = i;
+            }
+            b'\'' => {
+                if !flush_plain(&mut plain_start, i, &mut f) {
+                    return;
+                }
+                let start = i;
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\'' {
+                        if bytes.get(i + 1) == Some(&b'\'') {
+                            i += 2;
+                        } else {
+                            i += 1;
+                            break;
+                        }
+                    } else if let Some(ch) = sql[i..].chars().next() {
+                        i += ch.len_utf8();
+                    } else {
+                        i += 1;
+                    }
+                }
+                if !f(SqlSpanKind::Quoted, start, &sql[start..i]) {
+                    return;
+                }
+                plain_start = i;
+            }
+            b'"' => {
+                if !flush_plain(&mut plain_start, i, &mut f) {
+                    return;
+                }
+                let start = i;
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'"' {
+                        if bytes.get(i + 1) == Some(&b'"') {
+                            i += 2;
+                        } else {
+                            i += 1;
+                            break;
+                        }
+                    } else if let Some(ch) = sql[i..].chars().next() {
+                        i += ch.len_utf8();
+                    } else {
+                        i += 1;
+                    }
+                }
+                if !f(SqlSpanKind::QuotedIdent, start, &sql[start..i]) {
+                    return;
+                }
+                plain_start = i;
+            }
+            b'-' if bytes.get(i + 1) == Some(&b'-') => {
+                if !flush_plain(&mut plain_start, i, &mut f) {
+                    return;
+                }
+                let start = i;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += sql[i..].chars().next().map_or(1, char::len_utf8);
+                }
+                if i < bytes.len() && bytes[i] == b'\n' {
+                    i += 1;
+                }
+                if !f(SqlSpanKind::Comment, start, &sql[start..i]) {
+                    return;
+                }
+                plain_start = i;
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                if !flush_plain(&mut plain_start, i, &mut f) {
+                    return;
+                }
+                let start = i;
+                i += 2;
+                let mut depth = 1usize;
+                while i < bytes.len() && depth > 0 {
+                    if bytes.get(i..i + 2) == Some(b"/*") {
+                        depth += 1;
+                        i += 2;
+                    } else if bytes.get(i..i + 2) == Some(b"*/") {
+                        depth -= 1;
+                        i += 2;
+                    } else if let Some(ch) = sql[i..].chars().next() {
+                        i += ch.len_utf8();
+                    } else {
+                        i += 1;
+                    }
+                }
+                if !f(SqlSpanKind::Comment, start, &sql[start..i]) {
+                    return;
+                }
+                plain_start = i;
+            }
+            b'$' if !prev.is_some_and(is_ident_continue) => {
+                let tag_end = sql[i + 1..]
+                    .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .map(|n| i + 1 + n);
+                match tag_end {
+                    Some(end)
+                        if bytes[end] == b'$'
+                            && (end == i + 1 || !bytes[i + 1].is_ascii_digit()) =>
+                    {
+                        if !flush_plain(&mut plain_start, i, &mut f) {
+                            return;
+                        }
+                        let start = i;
+                        let tag = &sql[i..=end];
+                        i = match sql[end + 1..].find(tag) {
+                            Some(close) => end + 1 + close + tag.len(),
+                            None => bytes.len(),
+                        };
+                        if !f(SqlSpanKind::DollarQuoted, start, &sql[start..i]) {
+                            return;
+                        }
+                        plain_start = i;
+                    }
+                    _ => i += 1,
+                }
+            }
+            _ => {
+                i += sql[i..].chars().next().map_or(1, char::len_utf8);
+            }
+        }
+    }
+    let _ = flush_plain(&mut plain_start, bytes.len(), &mut f);
+}
+
+/// Scan `sql` for `$n` placeholders outside quoted strings, quoted identifiers,
+/// dollar-quoted bodies and comments (`--` and nested `/* ... */`), returning
+/// `(start, end, n)` byte ranges in source order.
+fn dollar_placeholders(sql: &str) -> Vec<(usize, usize, usize)> {
+    let mut found = Vec::new();
+    walk_sql(sql, |kind, base, slice| {
+        if kind != SqlSpanKind::Plain {
+            return true;
+        }
+        let bytes = slice.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'$' && bytes.get(i + 1).is_some_and(u8::is_ascii_digit) {
+                let mut j = i + 1;
+                while j < bytes.len() && bytes[j].is_ascii_digit() {
+                    j += 1;
+                }
+                if let Ok(n) = slice[i + 1..j].parse::<usize>()
+                    && n > 0
+                {
+                    found.push((base + i, base + j, n));
+                }
+                i = j;
+            } else {
+                i += 1;
+            }
+        }
+        true
+    });
+    found
+}
+
 /// [`translate`], with placeholders renumbered when the statement leaves
 /// parameters out (`?2` alone): PostgreSQL cannot type a parameter no
 /// placeholder names. Returns, for each `$n`, the given parameter it takes
 /// (0-based), or nothing when they are in order.
 pub fn translate_ordered(sql: &str) -> (String, Vec<usize>) {
     let translated = translate(sql).into_owned();
-    // The `$n` the translation wrote, outside quotes (they are the only `$`
-    // followed by digits that translate emits; dollar quotes are never
-    // followed by a digit).
+    let placeholders = dollar_placeholders(&translated);
     let mut used = std::collections::BTreeSet::new();
-    let bytes = translated.as_bytes();
-    let mut i = 0;
-    let mut in_quote: Option<u8> = None;
-    while i < bytes.len() {
-        let b = bytes[i];
-        match in_quote {
-            Some(q) if b == q => in_quote = None,
-            Some(_) => {}
-            None if b == b'\'' || b == b'"' => in_quote = Some(b),
-            None if b == b'$' && bytes.get(i + 1).is_some_and(u8::is_ascii_digit) => {
-                let mut j = i + 1;
-                while j < bytes.len() && bytes[j].is_ascii_digit() {
-                    j += 1;
-                }
-                if let Ok(n) = translated[i + 1..j].parse::<usize>() {
-                    used.insert(n);
-                }
-                i = j;
-                continue;
-            }
-            None => {}
-        }
-        i += 1;
+    for &(_, _, n) in &placeholders {
+        used.insert(n);
     }
     let max = used.iter().next_back().copied().unwrap_or(0);
     if used.len() == max {
@@ -915,63 +1121,14 @@ pub fn translate_ordered(sql: &str) -> (String, Vec<usize>) {
         used.iter().enumerate().map(|(k, &n)| (n, k + 1)).collect();
     let order: Vec<usize> = used.iter().map(|&n| n - 1).collect();
     let mut out = String::with_capacity(translated.len());
-    let mut i = 0;
-    let mut in_quote: Option<u8> = None;
-    while i < bytes.len() {
-        let b = bytes[i];
-        match in_quote {
-            Some(q) if b == q => in_quote = None,
-            Some(_) => {}
-            None if b == b'\'' || b == b'"' => in_quote = Some(b),
-            None if b == b'$' && bytes.get(i + 1).is_some_and(u8::is_ascii_digit) => {
-                let mut j = i + 1;
-                while j < bytes.len() && bytes[j].is_ascii_digit() {
-                    j += 1;
-                }
-                let n = translated[i + 1..j].parse::<usize>().unwrap_or(0);
-                out.push('$');
-                out.push_str(&renumber.get(&n).copied().unwrap_or(n).to_string());
-                i = j;
-                continue;
-            }
-            None => {}
-        }
-        out.push(b as char);
-        i += 1;
+    let mut last = 0usize;
+    for (start, end, n) in placeholders {
+        out.push_str(&translated[last..start]);
+        out.push('$');
+        out.push_str(&renumber.get(&n).copied().unwrap_or(n).to_string());
+        last = end;
     }
-    // Pushing bytes as chars is right only for ASCII; rebuild from slices
-    // when the statement has other characters.
-    if !translated.is_ascii() {
-        let mut out = String::with_capacity(translated.len());
-        let mut last = 0;
-        let mut i = 0;
-        let mut in_quote: Option<u8> = None;
-        while i < bytes.len() {
-            let b = bytes[i];
-            match in_quote {
-                Some(q) if b == q => in_quote = None,
-                Some(_) => {}
-                None if b == b'\'' || b == b'"' => in_quote = Some(b),
-                None if b == b'$' && bytes.get(i + 1).is_some_and(u8::is_ascii_digit) => {
-                    let mut j = i + 1;
-                    while j < bytes.len() && bytes[j].is_ascii_digit() {
-                        j += 1;
-                    }
-                    let n = translated[i + 1..j].parse::<usize>().unwrap_or(0);
-                    out.push_str(&translated[last..i]);
-                    out.push('$');
-                    out.push_str(&renumber.get(&n).copied().unwrap_or(n).to_string());
-                    last = j;
-                    i = j;
-                    continue;
-                }
-                None => {}
-            }
-            i += 1;
-        }
-        out.push_str(&translated[last..]);
-        return (out, order);
-    }
+    out.push_str(&translated[last..]);
     (out, order)
 }
 
@@ -982,65 +1139,27 @@ pub fn translate(sql: &str) -> Cow<'_, str> {
     if !sql.contains('?') {
         return Cow::Borrowed(sql);
     }
-    let bytes = sql.as_bytes();
     let mut out = String::with_capacity(sql.len() + 16);
-    let (mut i, mut next) = (0usize, 1usize);
-    let mut start = 0usize;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\'' | b'"' => {
-                let quote = bytes[i];
-                i += 1;
-                while i < bytes.len() {
-                    if bytes[i] == quote {
-                        if bytes.get(i + 1) == Some(&quote) {
-                            i += 2;
-                            continue;
-                        }
-                        break;
-                    }
-                    i += 1;
-                }
-                i += 1;
-            }
-            b'-' if bytes.get(i + 1) == Some(&b'-') => {
-                while i < bytes.len() && bytes[i] != b'\n' {
-                    i += 1;
-                }
-            }
-            b'/' if bytes.get(i + 1) == Some(&b'*') => {
-                i += 2;
-                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                    i += 1;
-                }
-                i += 2;
-            }
-            b'$' => {
-                // A dollar quote: $$…$$ or $tag$…$tag$.
-                let tag_end = sql[i + 1..]
-                    .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                    .map(|n| i + 1 + n);
-                match tag_end {
-                    Some(end) if bytes[end] == b'$' && !bytes[i + 1].is_ascii_digit() => {
-                        let tag = &sql[i..=end];
-                        match sql[end + 1..].find(tag) {
-                            Some(close) => i = end + 1 + close + tag.len(),
-                            None => i = bytes.len(),
-                        }
-                    }
-                    _ => i += 1,
-                }
-            }
-            b'?' => {
-                out.push_str(&sql[start..i]);
+    let mut next = 1usize;
+    walk_sql(sql, |kind, _, slice| {
+        if kind != SqlSpanKind::Plain {
+            out.push_str(slice);
+            return true;
+        }
+        let bytes = slice.as_bytes();
+        let mut i = 0usize;
+        let mut start = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'?' {
+                out.push_str(&slice[start..i]);
                 let mut j = i + 1;
                 while j < bytes.len() && bytes[j].is_ascii_digit() {
                     j += 1;
                 }
                 if j > i + 1 {
                     out.push('$');
-                    out.push_str(&sql[i + 1..j]);
-                    if let Ok(n) = sql[i + 1..j].parse::<usize>() {
+                    out.push_str(&slice[i + 1..j]);
+                    if let Ok(n) = slice[i + 1..j].parse::<usize>() {
                         next = next.max(n + 1);
                     }
                 } else {
@@ -1050,12 +1169,63 @@ pub fn translate(sql: &str) -> Cow<'_, str> {
                 }
                 i = j;
                 start = j;
+            } else {
+                i += 1;
             }
-            _ => i += 1,
         }
-    }
-    out.push_str(&sql[start.min(sql.len())..]);
+        out.push_str(&slice[start.min(slice.len())..]);
+        true
+    });
     Cow::Owned(out)
+}
+
+/// Whether `sql` names the `rowid` column as an identifier token outside
+/// single-quoted string literals, comments (`--` and `/* ... */`), and
+/// dollar-quoted bodies.
+fn sql_names_rowid(sql: &str) -> bool {
+    let mut found = false;
+    walk_sql(sql, |kind, _, slice| {
+        match kind {
+            SqlSpanKind::QuotedIdent => {
+                let inner = slice
+                    .strip_prefix('"')
+                    .and_then(|s| s.strip_suffix('"'))
+                    .unwrap_or(slice);
+                let unescaped = if inner.contains("\"\"") {
+                    Cow::Owned(inner.replace("\"\"", "\""))
+                } else {
+                    Cow::Borrowed(inner)
+                };
+                if unescaped.eq_ignore_ascii_case("rowid") {
+                    found = true;
+                    return false;
+                }
+            }
+            SqlSpanKind::Plain => {
+                let bytes = slice.as_bytes();
+                let mut i = 0usize;
+                while i < bytes.len() {
+                    if bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' {
+                        let start = i;
+                        while i < bytes.len()
+                            && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_')
+                        {
+                            i += 1;
+                        }
+                        if slice[start..i].eq_ignore_ascii_case("rowid") {
+                            found = true;
+                            return false;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            _ => {}
+        }
+        true
+    });
+    found
 }
 
 /// Whether `sql` changes tables (prepared statements made before it may
@@ -1119,39 +1289,14 @@ pub fn sqlite_sql(sql: &str) -> Cow<'_, str> {
 /// identifiers and `--` comments.
 fn map_plain(sql: &str, f: impl Fn(&str) -> String) -> Cow<'_, str> {
     let mut out = String::with_capacity(sql.len() + 16);
-    let mut plain = String::new();
-    let mut chars = sql.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '\'' | '"' => {
-                out.push_str(&f(&std::mem::take(&mut plain)));
-                out.push(c);
-                while let Some(q) = chars.next() {
-                    out.push(q);
-                    if q == c {
-                        if chars.peek() == Some(&c) {
-                            out.push(c);
-                            chars.next();
-                        } else {
-                            break;
-                        }
-                    }
-                }
-            }
-            '-' if chars.peek() == Some(&'-') => {
-                out.push_str(&f(&std::mem::take(&mut plain)));
-                out.push(c);
-                for q in chars.by_ref() {
-                    out.push(q);
-                    if q == '\n' {
-                        break;
-                    }
-                }
-            }
-            c => plain.push(c),
+    walk_sql(sql, |kind, _, slice| {
+        if kind == SqlSpanKind::Plain {
+            out.push_str(&f(slice));
+        } else {
+            out.push_str(slice);
         }
-    }
-    out.push_str(&f(&plain));
+        true
+    });
     Cow::Owned(out)
 }
 
@@ -1253,9 +1398,10 @@ fn now_ms() -> u64 {
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
 }
-/// Read-only mode (`--read-only`, `GRAPHICLE_READ_ONLY=1`): a SQLite store is
-/// opened read-only, write transactions are refused and no checkpoint runs,
-/// so the store's files stay byte for byte as they were.
+/// Read-only mode (`--read-only`, `GRAPHICLE_READ_ONLY=1`): SQLite stores are
+/// opened read-only and immutable, PostgreSQL sessions set
+/// `default_transaction_read_only = on`, write transactions and schema writes
+/// are refused, and no checkpoint runs, so nothing in the store changes.
 static READ_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// What a write transaction in [`read_only`] mode is refused with.
@@ -1318,9 +1464,18 @@ pub fn wal_report() -> serde_json::Value {
 /// `WITHOUT ROWID`. Statements without `CREATE TABLE` or `ADD COLUMN` are
 /// left as they are.
 pub fn sqlite_ddl(sql: &str) -> Cow<'_, str> {
-    let upper = sql.to_ascii_uppercase();
-    // Function bodies (dollar-quoted) are PostgreSQL's own.
-    if !(upper.contains("CREATE TABLE") || upper.contains("ADD COLUMN")) || sql.contains("$$") {
+    let mut has_ddl = false;
+    walk_sql(sql, |kind, _, slice| {
+        if kind == SqlSpanKind::Plain {
+            let upper = slice.to_ascii_uppercase();
+            if upper.contains("CREATE TABLE") || upper.contains("ADD COLUMN") {
+                has_ddl = true;
+                return false;
+            }
+        }
+        true
+    });
+    if !has_ddl {
         return Cow::Borrowed(sql);
     }
     static PATTERNS: OnceLock<[(regex::Regex, &'static str); 5]> = OnceLock::new();
@@ -1339,50 +1494,13 @@ pub fn sqlite_ddl(sql: &str) -> Cow<'_, str> {
             (re(r"(?i)\)\s*WITHOUT\s+ROWID"), ")"),
         ]
     });
-    // Only outside quoted text and comments: a default of 'INTEGER' stays as
-    // it is, and a comment's apostrophe opens no quote.
-    let mut out = String::with_capacity(sql.len() + 16);
-    let mut plain = String::new();
-    let flush = |plain: &mut String, out: &mut String| {
-        let mut part = std::mem::take(plain);
+    map_plain(sql, |part| {
+        let mut part = part.to_string();
         for (pattern, with) in patterns {
             part = pattern.replace_all(&part, *with).into_owned();
         }
-        out.push_str(&part);
-    };
-    let mut chars = sql.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '\'' => {
-                flush(&mut plain, &mut out);
-                out.push(c);
-                while let Some(q) = chars.next() {
-                    out.push(q);
-                    if q == '\'' {
-                        if chars.peek() == Some(&'\'') {
-                            out.push('\'');
-                            chars.next();
-                        } else {
-                            break;
-                        }
-                    }
-                }
-            }
-            '-' if chars.peek() == Some(&'-') => {
-                flush(&mut plain, &mut out);
-                out.push(c);
-                for q in chars.by_ref() {
-                    out.push(q);
-                    if q == '\n' {
-                        break;
-                    }
-                }
-            }
-            c => plain.push(c),
-        }
-    }
-    flush(&mut plain, &mut out);
-    Cow::Owned(out)
+        part
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1719,27 +1837,161 @@ fn tls_policy(config: &mut postgres::Config, allow_plaintext: bool) -> Result<bo
     Ok(true)
 }
 
+/// Extract `password=...` values from a libpq keyword=value string even when
+/// another parameter prevents `postgres::Config::parse` from succeeding.
+fn libpq_passwords(address: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    let bytes = address.as_bytes();
+    let mut cursor = 0;
+    while cursor < bytes.len() {
+        while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+            cursor += 1;
+        }
+        if cursor == bytes.len() {
+            break;
+        }
+        let key_start = cursor;
+        while cursor < bytes.len() && bytes[cursor] != b'=' && !bytes[cursor].is_ascii_whitespace()
+        {
+            cursor += 1;
+        }
+        if cursor == bytes.len() || bytes[cursor] != b'=' {
+            while cursor < bytes.len() && !bytes[cursor].is_ascii_whitespace() {
+                cursor += 1;
+            }
+            continue;
+        }
+        let key = &address[key_start..cursor];
+        cursor += 1;
+        let quote = bytes
+            .get(cursor)
+            .copied()
+            .filter(|b| *b == b'\'' || *b == b'"');
+        let raw_start = if quote.is_some() { cursor + 1 } else { cursor };
+        let mut unescaped = String::new();
+        if let Some(quote) = quote {
+            cursor += 1;
+            while cursor < bytes.len() {
+                if bytes[cursor] == b'\\' {
+                    if let Some(next) = address[cursor + 1..].chars().next() {
+                        unescaped.push(next);
+                        cursor += 1 + next.len_utf8();
+                    } else {
+                        cursor += 1;
+                    }
+                } else if bytes[cursor] == quote {
+                    break;
+                } else if let Some(ch) = address[cursor..].chars().next() {
+                    unescaped.push(ch);
+                    cursor += ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+        } else {
+            while cursor < bytes.len() && !bytes[cursor].is_ascii_whitespace() {
+                if let Some(ch) = address[cursor..].chars().next() {
+                    unescaped.push(ch);
+                    cursor += ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+        }
+        let raw_end = cursor;
+        if quote.is_some() && cursor < bytes.len() {
+            cursor += 1;
+        }
+        if key == "password" {
+            let raw = &address[raw_start..raw_end];
+            if !raw.is_empty() {
+                found.push(raw.to_string());
+            }
+            if !unescaped.is_empty() && unescaped != raw {
+                found.push(unescaped);
+            }
+        }
+    }
+    found
+}
+
+/// Percent-decode a URL userinfo password best-effort for redaction.
+fn percent_decode_secret(raw: &str) -> Option<String> {
+    if !raw.contains('%') {
+        return None;
+    }
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && let Some(digits) = raw.get(i + 1..i + 3)
+            && let Ok(byte) = u8::from_str_radix(digits, 16)
+        {
+            out.push(byte);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).ok()
+}
+
 /// `message` with the password of `url`, if it has one, replaced: a
 /// connection error never carries the secret it was given.
 pub fn redact(message: &str, url: &str) -> String {
     let mut out = message.to_string();
-    let parsed: Option<postgres::Config> = url.parse().ok();
+    let normalized = normalize_verify_ssl_mode(url);
+    let parsed: Option<postgres::Config> = normalized.parse().ok();
     let mut secrets: Vec<String> = Vec::new();
     if let Some(password) = parsed.as_ref().and_then(|c| c.get_password()) {
         secrets.push(String::from_utf8_lossy(password).into_owned());
     }
-    // A URL that does not parse may still hold `:password@`.
-    if let Some(rest) = url.split("://").nth(1)
-        && let Some(userinfo) = rest.split('@').next().filter(|_| rest.contains('@'))
-        && let Some((_, password)) = userinfo.split_once(':')
-    {
-        secrets.push(password.to_string());
+    // A URL (even a malformed one) may hold `:password@` in its authority or
+    // `?password=...` / `&password=...` in its query string.
+    if let Some(rest) = url.split("://").nth(1) {
+        let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let authority = &rest[..authority_end];
+        if let Some((userinfo, _)) = authority.rsplit_once('@')
+            && let Some((_, password)) = userinfo.split_once(':')
+        {
+            secrets.push(password.to_string());
+            if let Some(decoded) = percent_decode_secret(password) {
+                secrets.push(decoded);
+            }
+        }
+    } else {
+        // A libpq keyword=value string that failed to parse may still hold `password=...`.
+        secrets.extend(libpq_passwords(url));
     }
+    if let Some((_, query_and_fragment)) = url.split_once('?') {
+        let query = query_and_fragment
+            .split_once('#')
+            .map_or(query_and_fragment, |(q, _)| q);
+        for pair in query.split('&') {
+            if let Some((key, value)) = pair.split_once('=')
+                && key.eq_ignore_ascii_case("password")
+                && !value.is_empty()
+            {
+                secrets.push(value.to_string());
+                if let Some(decoded) = percent_decode_secret(value) {
+                    secrets.push(decoded);
+                }
+            }
+        }
+    }
+    // Longest secrets first so shorter substrings do not leave fragments behind.
+    secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    secrets.dedup();
     for secret in secrets.into_iter().filter(|s| s.len() >= 2) {
         out = out.replace(&secret, "***");
     }
     if out.contains(url) && url.len() > 8 {
         out = out.replace(url, "(the database address)");
+    }
+    if normalized != url && out.contains(&normalized) && normalized.len() > 8 {
+        out = out.replace(&normalized, "(the database address)");
     }
     out
 }
@@ -1878,6 +2130,10 @@ pub struct Database {
     /// Bumped by every schema change this process makes to the store
     /// (DDL), which outdates every session's prepared statements for it.
     generation: Arc<std::sync::atomic::AtomicU64>,
+    /// Whether `am_embedding_cache` has already been verified/created in this
+    /// PostgreSQL schema by this process, avoiding repeated `CREATE TABLE`
+    /// DDL that would bump `generation`.
+    embedding_cache_ready: std::sync::atomic::AtomicBool,
     /// A SQLite store's write-ahead log limit in bytes (0: none).
     wal_limit: std::sync::atomic::AtomicU64,
     /// Whether this process is checkpointing the log, and until when a
@@ -1904,8 +2160,29 @@ pub fn valid_schema(name: &str) -> bool {
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
-/// This process's stores, by server address and schema.
-type Registry = Mutex<HashMap<(String, String), Arc<Database>>>;
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct PoolKey {
+    url: String,
+    allow_plaintext: bool,
+    root_cert: Option<PathBuf>,
+    pool: u32,
+    statement_timeout_ms: u128,
+}
+
+impl PoolKey {
+    fn from_settings(settings: &Settings) -> Self {
+        Self {
+            url: settings.url.clone(),
+            allow_plaintext: settings.allow_plaintext,
+            root_cert: settings.root_cert.clone(),
+            pool: settings.pool,
+            statement_timeout_ms: settings.statement_timeout.as_millis(),
+        }
+    }
+}
+
+/// This process's stores, by server pool settings and schema.
+type Registry = Mutex<HashMap<(PoolKey, String), Arc<Database>>>;
 static DATABASES: OnceLock<Registry> = OnceLock::new();
 
 impl Database {
@@ -1917,6 +2194,21 @@ impl Database {
         }
     }
 
+    /// Current schema DDL generation counter (for diagnostics and tests).
+    pub fn schema_generation(&self) -> u64 {
+        self.generation.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) fn embedding_cache_ready(&self) -> bool {
+        self.embedding_cache_ready
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) fn mark_embedding_cache_ready(&self) {
+        self.embedding_cache_ready
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
     /// A SQLite file as a store (`store`) or a cache.
     pub fn sqlite(path: &Path, store: bool) -> Arc<Database> {
         Arc::new(Database {
@@ -1925,6 +2217,7 @@ impl Database {
             temporary: false,
             lock_key: 0,
             generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            embedding_cache_ready: std::sync::atomic::AtomicBool::new(false),
             wal_limit: std::sync::atomic::AtomicU64::new(DEFAULT_WAL_LIMIT),
             checkpoint: checkpoint_gate(path),
             backend: Backend::Sqlite {
@@ -2014,6 +2307,9 @@ impl Database {
     /// returned [`CopyLock`] is taken before the schema is created and
     /// holds off [`Database::discard_unfinished`] until it is dropped.
     pub fn create_unfinished(path: &Path, origin: Origin) -> Result<(Arc<Database>, CopyLock)> {
+        if read_only() {
+            return Err(Error::Other(READ_ONLY_REFUSAL.into()));
+        }
         let settings = Settings::from_environment()?;
         let schema = format!("g_{}", &uuid::Uuid::new_v4().simple().to_string()[..24]);
         let key = copy_key(&schema);
@@ -2098,6 +2394,9 @@ impl Database {
     /// touched. One that the other command left, or whose import or
     /// restore is still running (its [`CopyLock`] is held), is refused.
     pub fn discard_unfinished(path: &Path, origin: Origin) -> Result<bool> {
+        if read_only() {
+            return Err(Error::Other(READ_ONLY_REFUSAL.into()));
+        }
         match Self::named_in(path)? {
             Named::Missing => Ok(false),
             Named::File(file) if file.left().is_none() => Ok(false),
@@ -2193,6 +2492,9 @@ impl Database {
     /// created with a new schema when `create` and the file does not exist.
     /// Without `GRAPHICLE_DATABASE_URL`, a cache file is a SQLite file.
     pub fn for_file(path: &Path, create: bool) -> Result<Arc<Database>> {
+        if create && read_only() {
+            return Err(Error::Other(READ_ONLY_REFUSAL.into()));
+        }
         let named = path
             .file_name()
             .is_some_and(|name| name == std::ffi::OsStr::new(SCHEMA_FILE));
@@ -2245,7 +2547,10 @@ impl Database {
     /// The store in `schema`, named by the file at `path`.
     fn named_by(settings: &Settings, schema: &str, path: &Path) -> Result<Arc<Database>> {
         let database = Self::open(settings, schema)?;
-        if database.file.as_deref() != Some(path) {
+        // Match SQLite's `sqlite3_db_filename` realpath resolution so callers
+        // deriving sibling paths (e.g. `gf-cache`) see canonical paths on macOS.
+        let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        if database.file.as_deref() != Some(canonical.as_path()) {
             // The same schema reached through another path (a moved data
             // folder): keep one pool, and remember the latest path.
             let mut all = DATABASES
@@ -2257,15 +2562,21 @@ impl Database {
             };
             let replaced = Arc::new(Database {
                 schema: database.schema.clone(),
-                file: Some(path.to_path_buf()),
+                file: Some(canonical),
                 temporary: false,
                 lock_key: database.lock_key,
                 generation: database.generation.clone(),
+                embedding_cache_ready: std::sync::atomic::AtomicBool::new(
+                    database.embedding_cache_ready(),
+                ),
                 wal_limit: std::sync::atomic::AtomicU64::new(0),
                 checkpoint: Arc::new(CheckpointGate::default()),
                 backend: Backend::Postgres(pool.clone()),
             });
-            all.insert((settings.url.clone(), schema.to_string()), replaced.clone());
+            all.insert(
+                (PoolKey::from_settings(settings), schema.to_string()),
+                replaced.clone(),
+            );
             return Ok(replaced);
         }
         Ok(database)
@@ -2276,7 +2587,7 @@ impl Database {
         if !valid_schema(schema) {
             return Err(Error::Other("Invalid store schema".into()));
         }
-        let key = (settings.url.clone(), schema.to_string());
+        let key = (PoolKey::from_settings(settings), schema.to_string());
         let mut all = DATABASES
             .get_or_init(|| Mutex::new(HashMap::new()))
             .lock()
@@ -2291,6 +2602,7 @@ impl Database {
             temporary: false,
             lock_key: lock_key(schema),
             generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            embedding_cache_ready: std::sync::atomic::AtomicBool::new(false),
             wal_limit: std::sync::atomic::AtomicU64::new(0),
             checkpoint: Arc::new(CheckpointGate::default()),
             backend: Backend::Postgres(pool),
@@ -2348,45 +2660,80 @@ impl Database {
                 return Ok(Connection::sqlite(self.clone(), lite));
             }
         };
-        let session = blocking(|| pool.get()).map_err(|e| Error::Connect(e.to_string()))?;
-        let connection = Connection {
-            session: RefCell::new(Some(session)),
-            lite: None,
-            database: self.clone(),
-            in_transaction: Cell::new(false),
-            implicit: RefCell::new(None),
-            savepoints: Cell::new(0),
-            changes: Cell::new(0),
-            busy: Cell::new(DEFAULT_BUSY),
-            query_only: Cell::new(false),
-            allocated: RefCell::new(HashMap::new()),
-        };
-        let schema = self.schema.clone();
-        let generation = self.generation.load(std::sync::atomic::Ordering::Acquire);
-        connection.with(move |session| {
-            if session.schema != schema {
-                session
-                    .client
-                    .batch_execute(&format!("SET search_path TO \"{schema}\""))?;
-                // Statements were prepared against the other schema's tables.
-                session.statements.clear();
-                session.schema = schema;
-            } else if session.generation != generation {
-                // A schema change since: prepare again.
-                session.statements.clear();
+        let mut attempts = 0usize;
+        loop {
+            attempts += 1;
+            let session = blocking(|| pool.get()).map_err(|e| Error::Connect(e.to_string()))?;
+            let connection = Connection {
+                session: RefCell::new(Some(session)),
+                lite: None,
+                database: self.clone(),
+                in_transaction: Cell::new(false),
+                implicit: RefCell::new(None),
+                savepoints: Cell::new(0),
+                changes: Cell::new(0),
+                busy: Cell::new(DEFAULT_BUSY),
+                query_only: Cell::new(false),
+                allocated: RefCell::new(HashMap::new()),
+            };
+            let schema = self.schema.clone();
+            let generation = self.generation.load(std::sync::atomic::Ordering::Acquire);
+            let ro = read_only();
+            let setup = connection.with(move |session| {
+                if session.client.is_closed() {
+                    return Err(Error::Connect("the connection was closed".into()));
+                }
+                if session.schema != schema {
+                    session
+                        .client
+                        .batch_execute(&format!("SET search_path TO \"{schema}\""))?;
+                    // Statements were prepared against the other schema's tables.
+                    session.statements.clear();
+                    session.schema = schema;
+                } else if session.generation != generation {
+                    // A schema change since: prepare again.
+                    session.statements.clear();
+                }
+                if session.read_only != ro {
+                    session.client.batch_execute(if ro {
+                        "SET default_transaction_read_only = on"
+                    } else {
+                        "SET default_transaction_read_only = off"
+                    })?;
+                    session.read_only = ro;
+                }
+                session.generation = generation;
+                Ok(())
+            });
+            match setup.and_then(|()| connection.apply_busy()) {
+                Ok(()) => return Ok(connection),
+                Err(Error::Connect(_)) if attempts == 1 => {
+                    // Discard the broken session without returning it cleanly,
+                    // then retry checkout once.
+                    if let Some(session) = connection.session.borrow_mut().take() {
+                        blocking(move || drop(session));
+                    }
+                    continue;
+                }
+                Err(error) => return Err(error),
             }
-            session.generation = generation;
-            Ok(())
-        })?;
-        connection.apply_busy()?;
-        Ok(connection)
+        }
     }
 
     /// Drop the schema and everything in it (`graphicle offboard` of a whole
     /// store, tests). PostgreSQL stores only.
     pub fn drop_schema(&self) -> Result<()> {
+        if read_only() {
+            return Err(Error::Other(READ_ONLY_REFUSAL.into()));
+        }
         if self.engine() != Engine::Postgres {
             return Err(Error::Other("Not a PostgreSQL store".into()));
+        }
+        self.embedding_cache_ready
+            .store(false, std::sync::atomic::Ordering::Release);
+        if let Some(databases) = DATABASES.get() {
+            let mut all = databases.lock().unwrap_or_else(PoisonError::into_inner);
+            all.retain(|_, db| !std::ptr::eq(Arc::as_ptr(db), self));
         }
         let settings = Settings::from_environment()?;
         admin(
@@ -2555,6 +2902,8 @@ pub struct Session {
     statements: HashMap<String, (postgres::Statement, Arc<[usize]>)>,
     /// The session's `lock_timeout`, in milliseconds, as last set.
     lock_timeout_ms: u128,
+    /// Whether `default_transaction_read_only = on` is set on the session.
+    read_only: bool,
     /// Whether foreign keys are off for the session
     /// (`pragma_update(None, "foreign_keys", false)`).
     replica: bool,
@@ -2670,46 +3019,55 @@ impl Manager {
 
     /// A new client, with this store's session limits.
     fn client(&self) -> Result<postgres::Client> {
+        self.client_with_read_only(read_only())
+    }
+
+    fn client_with_read_only(&self, ro: bool) -> Result<postgres::Client> {
         let connected = match &self.tls {
             Some(tls) => self.config.connect(tls.clone()),
             None => self.config.connect(postgres::NoTls),
         };
         let mut client =
             connected.map_err(|e| Error::Connect(redact(&e.to_string(), &self.url)))?;
-        client.batch_execute(&format!(
+        let mut setup = format!(
             "SET lock_timeout = {}; SET statement_timeout = {}; SET idle_in_transaction_session_timeout = {}",
             DEFAULT_BUSY.as_millis(),
             self.statement_timeout.as_millis(),
             IDLE_IN_TRANSACTION.as_millis()
-        ))?;
+        );
+        if ro {
+            setup.push_str("; SET default_transaction_read_only = on");
+        }
+        client.batch_execute(&setup)?;
         Ok(client)
     }
 }
 
-static POOLS: OnceLock<Mutex<HashMap<String, r2d2::Pool<Manager>>>> = OnceLock::new();
+static POOLS: OnceLock<Mutex<HashMap<PoolKey, r2d2::Pool<Manager>>>> = OnceLock::new();
 
-/// This process's connections to the server at `settings.url`, shared by
-/// every store (schema) the process opens: a connection is moved to a
-/// store's schema when it is handed out ([`Database::connect`]), so the
-/// number of connections is bounded by `GRAPHICLE_DATABASE_POOL` however
-/// many stores a process uses.
+/// This process's connections to the server for `settings`, shared by
+/// every store (schema) the process opens with matching pool settings: a
+/// connection is moved to a store's schema when it is handed out
+/// ([`Database::connect`]), so the number of connections is bounded by
+/// `GRAPHICLE_DATABASE_POOL` however many stores a process uses.
 fn shared_pool(settings: &Settings) -> Result<r2d2::Pool<Manager>> {
+    let key = PoolKey::from_settings(settings);
     let mut pools = POOLS
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    if let Some(pool) = pools.get(&settings.url) {
+    if let Some(pool) = pools.get(&key) {
         return Ok(pool.clone());
     }
     let manager = Manager::new(settings)?;
     let pool = r2d2::Pool::builder()
         .max_size(settings.pool)
         .min_idle(Some(0))
-        .test_on_check_out(false)
+        .test_on_check_out(true)
         .idle_timeout(Some(Duration::from_secs(60)))
         .connection_timeout(Duration::from_secs(30))
         .build_unchecked(manager);
-    pools.insert(settings.url.clone(), pool.clone());
+    pools.insert(key, pool.clone());
     Ok(pool)
 }
 
@@ -2717,17 +3075,22 @@ impl r2d2::ManageConnection for Manager {
     type Connection = Session;
     type Error = Error;
     fn connect(&self) -> Result<Session> {
-        let client = self.client()?;
+        let ro = read_only();
+        let client = self.client_with_read_only(ro)?;
         Ok(Session {
             client,
             schema: String::new(),
             generation: 0,
             statements: HashMap::new(),
             lock_timeout_ms: DEFAULT_BUSY.as_millis(),
+            read_only: ro,
             replica: false,
         })
     }
     fn is_valid(&self, session: &mut Session) -> Result<()> {
+        if session.client.is_closed() {
+            return Err(Error::Connect("the connection was closed".into()));
+        }
         session
             .client
             .simple_query("")
@@ -2801,6 +3164,7 @@ impl Connection {
         let database = Arc::new(Database {
             lock_key: lock_key(&schema),
             generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            embedding_cache_ready: std::sync::atomic::AtomicBool::new(false),
             wal_limit: std::sync::atomic::AtomicU64::new(0),
             checkpoint: Arc::new(CheckpointGate::default()),
             schema,
@@ -3031,6 +3395,38 @@ impl Connection {
         Ok(usize::try_from(n).unwrap_or(usize::MAX))
     }
 
+    /// Execute `sql` without inserting it into `Session.statements` or
+    /// `rusqlite`'s prepared-statement cache, used by variable-width
+    /// [`Batch::flush`] statements.
+    fn execute_uncached(&self, sql: &str, values: &[Value]) -> Result<usize> {
+        if let Some(lite) = &self.lite {
+            let sql = sqlite_sql(sql);
+            let mut statement = lite.prepare(&sql)?;
+            let n = statement.execute(rusqlite::params_from_iter(values.iter().map(Lite)))?;
+            self.changes.set(n as u64);
+            return Ok(n);
+        }
+        let n = self.with(|session| {
+            let (translated, order) = translate_ordered(&sqlite_ddl(sql));
+            let refs = ordered(values, &order)?;
+            session
+                .client
+                .execute(translated.as_str(), &refs)
+                .map_err(Error::from)
+        })?;
+        self.changes.set(n);
+        Ok(usize::try_from(n).unwrap_or(usize::MAX))
+    }
+
+    /// Number of cached prepared statements currently held by this
+    /// PostgreSQL session (`None` on SQLite).
+    pub fn cached_statement_count(&self) -> Option<usize> {
+        if self.lite.is_some() {
+            return None;
+        }
+        self.with(|session| Ok(session.statements.len())).ok()
+    }
+
     /// Run statements with no parameters, separated by semicolons.
     pub fn execute_batch(&self, sql: &str) -> Result<()> {
         if let Some(lite) = &self.lite {
@@ -3138,7 +3534,7 @@ impl Connection {
         // Every table has a `rowid` column (as every SQLite table had a
         // rowid), which `SELECT *` lists in PostgreSQL but never did in
         // SQLite: it is left out unless the statement names it.
-        let hidden: Vec<bool> = if sql.to_ascii_lowercase().contains("rowid") {
+        let hidden: Vec<bool> = if sql_names_rowid(sql) {
             vec![false; columns.len()]
         } else {
             columns.iter().map(|c| c == "rowid").collect()
@@ -3188,7 +3584,7 @@ impl Connection {
                 columns,
             });
         }
-        let named = sql.to_ascii_lowercase().contains("rowid");
+        let named = sql_names_rowid(sql);
         let columns = self.with(|session| {
             let (statement, _) = session.statement(sql)?;
             Ok(statement
@@ -3232,7 +3628,8 @@ impl Connection {
             return Ok(lite.busy_timeout(self.busy.get())?);
         }
         let ms = self.busy.get().as_millis().clamp(1, i32::MAX as u128);
-        self.with(|session| {
+        let in_tx = self.in_transaction.get();
+        self.with(move |session| {
             // Foreign keys are on for every connection handed out.
             if session.replica {
                 session
@@ -3240,9 +3637,15 @@ impl Connection {
                     .batch_execute("SET session_replication_role = origin")?;
                 session.replica = false;
             }
-            // Pooled sessions keep their setting: set it only when it
-            // changes, not on every checkout.
-            if session.lock_timeout_ms != ms {
+            // Inside an open transaction use `SET LOCAL` so a temporary timeout
+            // never leaks into the pooled session; outside a transaction cache
+            // the session-level `lock_timeout`.
+            if in_tx {
+                session
+                    .client
+                    .batch_execute(&format!("SET LOCAL lock_timeout = {ms}"))
+                    .map_err(Error::from)?;
+            } else if session.lock_timeout_ms != ms {
                 session
                     .client
                     .batch_execute(&format!("SET lock_timeout = {ms}"))
@@ -3279,6 +3682,13 @@ impl Connection {
                 "SET session_replication_role = replica"
             };
             return self.with(move |session| {
+                // Foreign keys are already enforced in `origin` mode; avoid
+                // issuing `SET session_replication_role` (which requires
+                // superuser) unless we actually switched this session to
+                // `replica` earlier.
+                if on && !session.replica {
+                    return Ok(());
+                }
                 session.client.batch_execute(sql)?;
                 session.replica = !on;
                 Ok(())
@@ -3384,6 +3794,9 @@ impl Connection {
     /// A snapshot that may write elsewhere (copying a store into a scratch
     /// schema): `REPEATABLE READ`, without the write lock.
     pub fn snapshot_transaction(&mut self) -> Result<Transaction<'_>> {
+        if self::read_only() {
+            return Err(Error::Other(READ_ONLY_REFUSAL.into()));
+        }
         if self.in_transaction.get() {
             return Err(Error::Other(
                 "cannot start a transaction within a transaction".into(),
@@ -3402,10 +3815,13 @@ impl Connection {
         })
     }
     /// A write transaction that does not take the store's write lock
-    /// (`READ COMMITTED`): for a counter row, whose own row lock orders
-    /// concurrent writers. Only for writes that never depend on what other
-    /// writers do outside the rows they lock.
+    /// (`READ COMMITTED`): for a counter row or audited append-only namespace
+    /// writes whose own row locks order concurrent writers. Only for writes
+    /// that never depend on what other writers do outside the rows they lock.
     pub fn row_lock_transaction(&mut self) -> Result<Transaction<'_>> {
+        if self::read_only() {
+            return Err(Error::Other(READ_ONLY_REFUSAL.into()));
+        }
         if self.in_transaction.get() {
             return Err(Error::Other(
                 "cannot start a transaction within a transaction".into(),
@@ -3423,6 +3839,21 @@ impl Connection {
             connection: self,
             finished: false,
             savepoint: None,
+        })
+    }
+    /// Take this store's schema-wide transactional advisory lock inside an
+    /// open transaction on PostgreSQL (SQLite already holds `BEGIN IMMEDIATE`).
+    pub fn advisory_xact_lock(&self) -> Result<()> {
+        if self.lite.is_some() {
+            return Ok(());
+        }
+        let key = self.database.lock_key;
+        self.with(|session| {
+            session
+                .client
+                .execute("SELECT pg_advisory_xact_lock($1)", &[&key])
+                .map(|_| ())
+                .map_err(Error::from)
         })
     }
     /// A read-only snapshot: it sees the store as of its first statement,
@@ -3483,6 +3914,9 @@ impl Connection {
 
     /// Bulk-copy rows in (`COPY … FROM STDIN`) from `data`.
     pub fn copy_in(&self, sql: &str, data: &mut (dyn std::io::Read + Send)) -> Result<u64> {
+        if self::read_only() {
+            return Err(Error::Other(READ_ONLY_REFUSAL.into()));
+        }
         if self.lite.is_some() {
             return Err(Error::Other("COPY needs a PostgreSQL store".into()));
         }
@@ -3678,7 +4112,7 @@ impl<'c> Batch<'c> {
         sql.push(' ');
         sql.push_str(&self.tail);
         let values = std::mem::take(&mut self.values);
-        self.connection.execute(&sql, values)?;
+        self.connection.execute_uncached(&sql, &values)?;
         Ok(())
     }
 }
@@ -3999,6 +4433,18 @@ mod tests {
             translate_ordered("SELECT 'é', ?2"),
             ("SELECT 'é', $1".to_string(), vec![1])
         );
+        // Comments (including apostrophes and nested block comments), doubled
+        // quotes, and dollar-quoted bodies never confuse placeholder renumbering.
+        assert_eq!(
+            translate_ordered(
+                "SELECT 'it''s $2', ?3 -- don't touch $2\n/* outer /* $2 */ */ , $$ $1 $$, ?1"
+            ),
+            (
+                "SELECT 'it''s $2', $2 -- don't touch $2\n/* outer /* $2 */ */ , $$ $1 $$, $1"
+                    .to_string(),
+                vec![0, 2]
+            )
+        );
     }
 
     #[test]
@@ -4048,6 +4494,60 @@ mod tests {
         // 0
         let raw = [0u8, 0, 0, 0, 0, 0, 0, 0];
         assert_eq!(numeric(&raw).unwrap(), Value::Integer(0));
+        // NaN, +Infinity, -Infinity
+        let nan = [0u8, 0, 0, 0, 0xC0, 0, 0, 0];
+        assert!(matches!(numeric(&nan).unwrap(), Value::Real(v) if v.is_nan()));
+        let pinf = [0u8, 0, 0, 0, 0xD0, 0, 0, 0];
+        assert_eq!(numeric(&pinf).unwrap(), Value::Real(f64::INFINITY));
+        let ninf = [0u8, 0, 0, 0, 0xF0, 0, 0, 0];
+        assert_eq!(numeric(&ninf).unwrap(), Value::Real(f64::NEG_INFINITY));
+    }
+
+    #[test]
+    fn rowid_hiding_matches_tokens_not_strings_comments_or_substrings() {
+        assert!(!sql_names_rowid("SELECT * FROM t WHERE note = 'rowid'"));
+        assert!(!sql_names_rowid("SELECT * FROM t -- rowid\n"));
+        assert!(!sql_names_rowid("SELECT * FROM t /* rowid */"));
+        assert!(!sql_names_rowid("SELECT my_rowid, rowid_2 FROM t"));
+        assert!(!sql_names_rowid("SELECT $$rowid$$ FROM t"));
+        assert!(sql_names_rowid("SELECT rowid, id FROM t"));
+        assert!(sql_names_rowid("SELECT \"rowid\" FROM t"));
+        assert!(sql_names_rowid("SELECT ROWID FROM t"));
+    }
+
+    #[test]
+    fn pool_key_distinguishes_pool_and_tls_settings() {
+        let base = Settings {
+            url: "postgres://u@localhost/db".into(),
+            pool: 8,
+            allow_plaintext: false,
+            root_cert: None,
+            statement_timeout: Duration::from_secs(30),
+        };
+        let mut diff_timeout = base.clone();
+        diff_timeout.statement_timeout = Duration::from_secs(60);
+        let mut diff_pool = base.clone();
+        diff_pool.pool = 16;
+        let mut diff_plain = base.clone();
+        diff_plain.allow_plaintext = true;
+        let mut diff_cert = base.clone();
+        diff_cert.root_cert = Some(PathBuf::from("/tmp/ca.pem"));
+        assert_ne!(
+            PoolKey::from_settings(&base),
+            PoolKey::from_settings(&diff_timeout)
+        );
+        assert_ne!(
+            PoolKey::from_settings(&base),
+            PoolKey::from_settings(&diff_pool)
+        );
+        assert_ne!(
+            PoolKey::from_settings(&base),
+            PoolKey::from_settings(&diff_plain)
+        );
+        assert_ne!(
+            PoolKey::from_settings(&base),
+            PoolKey::from_settings(&diff_cert)
+        );
     }
 
     #[test]
@@ -4124,6 +4624,26 @@ mod tests {
         assert!(!redacted.contains("s3cret-pass"), "{redacted}");
         let keyword = "host=db.example.com password=hunter22x user=g";
         assert!(!redact("bad password hunter22x", keyword).contains("hunter22x"));
+        // sslmode=verify-full (normalized before parse) and malformed libpq
+        // strings still redact their passwords.
+        let verify_full = "host=db.example.com password='top secret' sslmode=verify-full user=g";
+        assert!(!redact("auth failed for top secret", verify_full).contains("top secret"));
+        let malformed = "host=db.example.com password='esc\\'pass' unknown_opt=1";
+        let redacted_malformed = redact("invalid config near esc'pass and esc\\'pass", malformed);
+        assert!(
+            !redacted_malformed.contains("esc'pass") && !redacted_malformed.contains("esc\\'pass"),
+            "{redacted_malformed}"
+        );
+        // Percent-encoded URL passwords and `@` inside query parameters.
+        let encoded_url = "postgresql://graphicle:p%40ssword@db.example.com/g?application_name=a@b";
+        let redacted_encoded = redact("failed with p%40ssword and p@ssword", encoded_url);
+        assert!(
+            !redacted_encoded.contains("p%40ssword") && !redacted_encoded.contains("p@ssword"),
+            "{redacted_encoded}"
+        );
+        // A percent sign before a character of several bytes is no escape.
+        let unescaped_url = "postgres://user:%a\u{20ac}pass@localhost/db?sslmode=nonsense";
+        assert!(!redact("failed with %a\u{20ac}pass", unescaped_url).contains("%a\u{20ac}pass"));
         let settings = Settings {
             url: url.into(),
             pool: 2,

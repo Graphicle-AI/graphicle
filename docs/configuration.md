@@ -46,13 +46,20 @@ one. A project whose saved query files were written by another version is
 read from the store instead, more slowly.
 `backup` in read-only mode needs a PATH outside the data folder.
 
-- The folder must hold a SQLite store last used by this version of
+- For SQLite, the folder must hold a store last used by this version of
   Graphicle (its `version.json`), and its write-ahead log
   (`reviews.sqlite3-wal`) must be empty: open it once without
   `--read-only` to update or close it.
 - SQLite reads the file as it is, without locks, so no other program may
   write to the store while a read-only one reads it.
-- A PostgreSQL store is not opened read-only.
+- For PostgreSQL, the folder must hold `postgres.json` and a matching
+  `version.json` for a migrated store. Every session sets
+  `default_transaction_read_only = on` and write transactions, migrations and
+  `backup` (which uses a temporary server-side scratch schema) are refused,
+  so a `SELECT`-only database role or read-only standby replica can serve
+  read-only queries. `graphicle --read-only serve` automatically disables
+  the background worker loop and skips writing `server.json`, and
+  `graphicle --read-only mcp` skips background projection draining.
 
 A store keeps the path each folder was synced from. Unpacked or moved to
 another folder, a project is still named by its id: `--project <id>` (an
@@ -132,6 +139,8 @@ store. A data folder with `postgres.json` is always a PostgreSQL store.
 | `GRAPHICLE_DATABASE_STATEMENT_TIMEOUT` | `600` | Seconds one statement may run (`statement_timeout`); `0` for no limit. A session left idle inside a transaction for 10 minutes is ended |
 | `GRAPHICLE_DATABASE_SSLROOTCERT` | system roots | A PEM file of the certificate authorities that sign the server's certificate (libpq's `PGSSLROOTCERT` is read too) |
 | `GRAPHICLE_DATABASE_ALLOW_PLAINTEXT` | unset | `1` allows `sslmode=disable` to a server on another machine |
+| `GRAPHICLE_NO_WORKER` | unset | `1` or `true` disables the background workflow worker loop in `graphicle serve` and `graphicle open` (same as `graphicle serve --no-worker`; always off under `--read-only`) |
+| `GRAPHICLE_NO_LINK_DRAIN` | unset | `1` or `true` skips draining workspace-wide `link` jobs locally during `graphicle sync` (same as `graphicle sync --no-link`), `build-graph` and `mcp`, leaving them queued for a dedicated `graphicle worker` |
 
 **Connections.** A server that is not on this machine (any host other
 than a Unix socket, `localhost` or a loopback address) is always reached
@@ -151,10 +160,9 @@ Other libpq environment variables (`PGHOST`, `PGPASSWORD`) are not read.
 Graphicle never writes the address or a password to a file, a log, an
 error or `doctor` output; an error that would carry the password has it
 replaced by `***`. The programs Graphicle starts that are not Graphicle
-(Git, the graph engine, document helpers, the browser opener) get
-neither `GRAPHICLE_DATABASE_URL` nor `PGPASSFILE`. The test commands `fix`
-runs and the driver of `see`, which you name, do not get the address either,
-but do get `PGPASSFILE`.
+(Git, the graph engine, document helpers, the browser opener, the test
+commands `fix` runs and the driver of `see`) get neither
+`GRAPHICLE_DATABASE_URL` nor `PGPASSFILE`.
 
 **The role.** Graphicle needs a role that may log in and create schemas
 in its database, and nothing more: not a superuser, and no `CREATEDB` or
@@ -192,6 +200,23 @@ own and are not counted) (`GRAPHICLE_PHASE_TIMINGS=1` also logs each one). Each
 connection's `application_name` is the command that opened it
 (`graphicle serve`, `graphicle sync`), so `pg_stat_activity` shows which
 process holds the lock.
+
+**Updating a large store.** The first start of a new version changes the
+tables and builds the new indexes in one transaction that holds the write lock
+and has no statement timeout. On a large store this can take minutes, in which
+other processes fail with "database is locked": stop them (`graphicle serve`,
+`graphicle worker` and syncs) before you start the new version.
+
+**Multi-node clusters.** When several hosts share one PostgreSQL schema
+(for example, read/MCP servers on multiple nodes and remote indexing
+runners), run `graphicle serve --no-worker` (or set `GRAPHICLE_NO_WORKER=1`)
+on query-serving nodes, pass `graphicle sync --no-link` (or set
+`GRAPHICLE_NO_LINK_DRAIN=1`) on remote runners, and run a single worker
+co-located with the PostgreSQL primary (`graphicle worker`, or one
+`graphicle serve` without `--no-worker`) so workspace-wide cross-repository
+linking runs at loopback latency instead of over WAN links. Cross-repository
+linking reads and resolves imports outside the write lock and commits only
+changed repositories in short per-repository write transactions.
 
 **Moving a SQLite store.** With `GRAPHICLE_DATABASE_URL` set, a data
 folder that has only `reviews.sqlite3` is refused by every command until
@@ -244,6 +269,105 @@ the store's tables. Keep the database on an encrypted volume, and expire
 WAL archives and base backups, if deleted data must not be recoverable.
 Provider secrets stay encrypted with the data folder's `vault.key` in
 either store; the key never goes to the database.
+
+When external vector cleanup is pending, `memory.delete` reports
+`external_pending: true` in its receipt until the background vector delete
+finishes. `memory.namespace.delete` also lists any external files outside the
+store that its transaction cannot purge directly (such as
+`GRAPHICLE_EMBEDDING_CACHE` entries or `.graphicle/wiki/namespaces/<ns>/`).
+`graphicle uninstall --purge` removes the data folder and leaves a PostgreSQL
+store's schema on its server: its report names the server and the schema and
+gives the `DROP SCHEMA` statement that removes it. With `--drop-schema` as
+well, it drops the schema too, after a confirmation of its own.
+
+### Hosted server and distributed workers
+
+When serving a team with `graphicle serve --public-origin URL` (see
+[team.md](team.md)), Graphicle enforces additional operator boundaries:
+
+- **Browser sessions and OAuth:** Browser sign-ins store the session in an
+  `HttpOnly; SameSite=Lax` cookie (`__Host-graphicle_session` when
+  `--public-origin` is set, `graphicle_session` otherwise) rather than browser
+  `sessionStorage`. Local `graphicle open` / `serve --open` launches hand
+  off one-time sign-in tickets through a `0600` private HTML redirect file
+  inside a `0700` folder in the data folder so tickets never appear on the
+  browser command line. Browser OAuth flows bind `/oauth/callback` to an
+  `HttpOnly` initiator cookie issued at `/oauth/start`.
+- **Outbound SSRF and credential isolation:** All workspace configuration APIs
+  (`model.configure`, `oauth.configure`, `connector.add`, `vector.configure`,
+  `worker.configure`, `graph.neo4j.configure`) require `secret:` or `oauth:`
+  vault references for credentials (never arbitrary bare host environment
+  variable names; `model.configure` permits a bare environment variable name
+  only when `operators_own` matches an entry with the same `key_env`,
+  `base_url`, and `protocol` already declared in the operator's `models.json`).
+  All HTTP endpoints require HTTPS (or HTTP on loopback only when not
+  hosted), without URL credentials, query, or fragment; `worker.configure`
+  requires `rediss://` (or loopback `redis://`). In `--public-origin` mode,
+  `model.configure`, `oauth.configure`, `connector.add`, `vector.configure`,
+  and `graph.neo4j.configure` enforce hosted public-URL validation (`HTTPS`
+  only, blocking loopback/localhost, `.local`/`.internal`/metadata hostnames,
+  private/reserved IPs, and DNS resolutions to private/reserved IPs), and
+  outbound hosted model, OAuth, connector, Qdrant vector, and Neo4j HTTP
+  requests pin those validated DNS addresses (`resolve_to_addrs`);
+  `worker.configure` uses `distributed::validate` (`rediss://` or loopback
+  `redis://`). The rule is for addresses that a workspace supplies, wherever
+  the call is made: in a request or in a background job. The model profiles
+  and `connector_endpoints` of the operator's own `models.json` keep the
+  ordinary rule, so a model on loopback or on your private network works on a
+  hosted server. So does a workspace's profile whose host is listed in
+  `GRAPHICLE_PROVIDER_HTTP_HOSTS` or `GRAPHICLE_PROVIDER_HTTP_KEY_HOSTS`.
+- **Separate worker processes:** `graphicle worker` cannot see that the server
+  beside it runs with `--public-origin`. Start it with `GRAPHICLE_HOSTED=1`
+  (or `true`), and it applies the same rule to the addresses that workspaces
+  supplied. Without it the worker follows the ordinary rule. Any other value
+  than `1`, `true`, `0` or `false` is refused.
+- **Local ONNX models (`local-inference`):** In `--public-origin` mode,
+  a workspace's `local_onnx` profiles require `GRAPHICLE_MODEL_DIR` to name the approved
+  model root directory; Graphicle confines `file://` model directories inside
+  it. In every mode it refuses a model directory, `MODEL.json` or model
+  asset that is a symbolic link: name the real directory, and copy the files
+  out of a cache that links to them.
+- **Operator-locked profiles:** Set `GRAPHICLE_IGNORE_DB_PROFILES=1` (or
+  `true`) to ignore workspace-stored model profiles (`am_model_profiles`) so
+  only the operator's `models.json` and environment settings apply (for
+  example in CI runners). `Profile.tokenizer` cannot be set through HTTP
+  `model.configure`.
+- **Distributed Redis/Valkey queues:** On one Redis server and database,
+  `queue.namespace` belongs to one workspace, whose projects may share it and
+  its workers. Redis Streams are scoped by `model_key`, and request/reply envelopes carry
+  HMAC-SHA256 authentication. Workers started with
+  `graphicle redis-worker --queue-config FILE` read the queue config safely
+  without following symbolic links and read the queue password from
+  `GRAPHICLE_REDIS_PASSWORD` (distinct from provider API keys).
+  - *One password or two:* the key that signs the envelopes comes from the
+    queue password. If the coordinator and its workers use Redis users with
+    different passwords, set `GRAPHICLE_REDIS_HMAC_KEY` to the same long random
+    value on all of them, or every envelope is refused. With it, someone who
+    knows only a Redis password cannot make a request or an answer.
+  - *Redis permissions*, on the keys that start with the namespace: the
+    coordinator needs `SET`, `GETDEL`, `DEL`, `XLEN`, `XADD`, `XINFO|GROUPS`,
+    `MULTI` and `EXEC`; a worker needs `SET`, `SETEX`, `GET`, `EXISTS`, `DEL`,
+    `EVAL`, `XGROUP|CREATE`, `XGROUP|DELCONSUMER`, `XREADGROUP`, `XAUTOCLAIM`,
+    `XACK`, `XDEL`, `MULTI` and `EXEC`. A worker that may not store an answer
+    stops when it starts, before it takes a request.
+  - *Upgrades:* requests now wait in one stream for each model profile, so a
+    coordinator and workers of 0.1.29 or earlier do not work with later ones.
+    Let the queue run empty, then upgrade and restart them all together. A job
+    whose model profile no worker serves fails after about ten seconds and
+    says so; the two profiles must have the same settings.
+- **Credentials per workspace:** a workspace stores at most 256 credentials,
+  the tokens of its connected accounts included. Past that, a new one is
+  refused until another is removed; renewing a connected account's tokens is
+  not.
+- **Requests at once and their time** (on a server of any kind):
+  `GRAPHICLE_HTTP_MAX_CONCURRENT` (16 to 4096, default 256) is how many
+  requests the server works on at once. A further one waits up to five
+  seconds, then gets status 503; `/health` always answers.
+  `GRAPHICLE_HTTP_TIMEOUT_SECS` (10 to 3600) is how long any request may take
+  before it gets status 504. Without it the limit is five minutes, and one
+  hour for MCP, project commands, graph projection and linking, memory
+  export, import and deletion, and the routes of an extension. The work goes
+  on after a 504, so look at its result before you send the request again.
 
 ## Models
 
@@ -1025,7 +1149,9 @@ run some of them in another process, start the server with `--jobs`, or set
 
 `graphicle worker` works on the same data folder and runs until it is stopped;
 `graphicle worker --once` runs one job, and after a `link` job also the one
-that came in meanwhile. `graphicle sync` runs the graph jobs of the project it
+that came in meanwhile. Beside a server with `--public-origin`, start it with
+`GRAPHICLE_HOSTED=1`
+([Hosted server](#hosted-server-and-distributed-workers)). `graphicle sync` runs the graph jobs of the project it
 syncs whatever the setting says. A `POST …/graph/link` request and the
 `graph_link` tool link in the process that answers them.
 
@@ -1086,3 +1212,4 @@ turns both off.
 | `GRAPHICLE_NO_AUTO_REFRESH=1` | Stops the engine from refreshing installed skills that an upgrade left behind |
 | `GRAPHICLE_NOW=TIME` | The time `update --history` and `history ingest` record as "when the graph learned this", in ISO 8601, instead of the clock's. A value that is no time is ignored |
 | `GRAPHICLE_PROFILE=1` | Prints time and memory per stage of `extract`, `update` and `watch` |
+| `GRAPHICLE_PACK_DIGESTS` / `GRAPHICLE_GRAMMAR_UNVERIFIED=1` | In custom builds without static `grammars-extra`, dynamic grammar packs require matching SHA-256 digests compiled in via `GRAPHICLE_PACK_DIGESTS`; unsigned co-located `manifest.json` files are refused unless `GRAPHICLE_GRAMMAR_UNVERIFIED=1` is set |

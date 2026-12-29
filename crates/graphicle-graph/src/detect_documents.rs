@@ -32,15 +32,29 @@ impl Default for DocumentLimits {
     }
 }
 pub fn file_within_size_cap(path: &Path, cap: u64) -> bool {
-    fs::metadata(path).is_ok_and(|m| m.len() <= cap)
+    crate::fsutil::may_follow(path)
+        && fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() <= cap)
+}
+fn open_checked_doc(path: &Path) -> Result<File> {
+    if !crate::fsutil::may_follow(path) {
+        return Err(crate::Error::Io(crate::fsutil::refused()));
+    }
+    if !fs::metadata(path).map_err(crate::Error::from)?.is_file() {
+        return Err("Not a regular file".into());
+    }
+    let file = File::open(path).map_err(crate::Error::from)?;
+    if !file.metadata().map_err(crate::Error::from)?.is_file() {
+        return Err("Not a regular file".into());
+    }
+    Ok(file)
 }
 pub fn zip_within_caps(path: &Path, limits: DocumentLimits) -> bool {
     if !file_within_size_cap(path, limits.raw_bytes) {
         return false;
     }
     let check = || -> Result<()> {
-        let mut archive = zip::ZipArchive::new(File::open(path).map_err(crate::Error::from)?)
-            .map_err(crate::Error::from)?;
+        let mut archive =
+            zip::ZipArchive::new(open_checked_doc(path)?).map_err(crate::Error::from)?;
         let (mut compressed, mut declared) = (0u128, 0u128);
         for i in 0..archive.len() {
             let f = archive.by_index_raw(i).map_err(crate::Error::from)?;
@@ -245,8 +259,8 @@ pub fn docx_to_markdown(path: &Path, limits: DocumentLimits) -> String {
         return String::new();
     }
     let convert = || -> Result<String> {
-        let mut archive = zip::ZipArchive::new(File::open(path).map_err(crate::Error::from)?)
-            .map_err(crate::Error::from)?;
+        let mut archive =
+            zip::ZipArchive::new(open_checked_doc(path)?).map_err(crate::Error::from)?;
         let styles = xml_member(&mut archive, "word/styles.xml").unwrap_or_default();
         let style_doc = parse_xml_part(&styles).ok();
         let mut style_names = HashMap::new();
@@ -307,7 +321,9 @@ pub fn docx_to_markdown(path: &Path, limits: DocumentLimits) -> String {
             } else {
                 ""
             };
-            lines.push(format!("{prefix}{value}"));
+            let line = format!("{prefix}{value}");
+            rendered.take(line.len() as u64)?;
+            lines.push(line);
         }
         Ok(lines.join("\n"))
     };
@@ -415,8 +431,8 @@ fn sheet_dimensions(path: &Path) -> HashMap<String, u32> {
     // Retain explicitly stored empty trailing columns; Calamine's used range
     // intentionally drops them while openpyxl iter_rows preserves dimensions.
     let parse = || -> Result<HashMap<String, u32>> {
-        let mut archive = zip::ZipArchive::new(File::open(path).map_err(crate::Error::from)?)
-            .map_err(crate::Error::from)?;
+        let mut archive =
+            zip::ZipArchive::new(open_checked_doc(path)?).map_err(crate::Error::from)?;
         let wb = xml_member(&mut archive, "xl/workbook.xml")?;
         let rel = xml_member(&mut archive, "xl/_rels/workbook.xml.rels")?;
         let wb = parse_xml_part(&wb)?;
@@ -615,8 +631,7 @@ fn structure_id(parts: &[&str]) -> String {
 }
 fn table_header_ranges(path: &Path) -> HashMap<String, (u32, u32, u32)> {
     let read = || -> Result<HashMap<String, (u32, u32, u32)>> {
-        let mut zip = zip::ZipArchive::new(File::open(path).map_err(crate::Error::from)?)
-            .map_err(crate::Error::from)?;
+        let mut zip = zip::ZipArchive::new(open_checked_doc(path)?).map_err(crate::Error::from)?;
         // zip decodes a name when it is read; one it cannot decode is not a
         // table part.
         let names = zip
@@ -796,7 +811,14 @@ pub fn extract_pdf_text(path: &Path, limits: DocumentLimits) -> String {
         return String::new();
     }
     let read = || {
-        let bytes = fs::read(path).map_err(|e| format!("PDF error: IO error: {e}"))?;
+        let file = open_checked_doc(path).map_err(|e| format!("PDF error: IO error: {e}"))?;
+        let mut bytes = Vec::new();
+        file.take(limits.raw_bytes.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .map_err(|e| format!("PDF error: IO error: {e}"))?;
+        if bytes.len() as u64 > limits.raw_bytes {
+            return Err("PDF error: file exceeds size limit".to_string());
+        }
         crate::detect_pdf::text_by_pages(&bytes)
     };
     let error = match std::panic::catch_unwind(read) {
@@ -819,7 +841,7 @@ pub fn extract_pdf_text(path: &Path, limits: DocumentLimits) -> String {
     let key = fsutil::path_string(path);
     if WARNED
         .lock()
-        .is_ok_and(|mut warned| warned.insert(key.clone()))
+        .is_ok_and(|mut warned| warned.len() < 1024 && warned.insert(key.clone()))
     {
         crate::rcfile::warn(format!(
             "[graphicle] WARNING: could not extract text from {key} ({error}); it contributes no content to the graph."
@@ -900,12 +922,18 @@ pub fn count_words(path: &Path, limits: DocumentLimits) -> usize {
         "docx" => docx_to_markdown(path, limits),
         "xlsx" => xlsx_to_markdown(path, limits),
         _ => {
-            if !path.is_file() {
-                return 0;
-            }
-            let Ok(bytes) = fs::read(path) else {
+            let Ok(file) = open_checked_doc(path) else {
                 return 0;
             };
+            let mut bytes = Vec::new();
+            if file
+                .take(limits.raw_bytes.saturating_add(1))
+                .read_to_end(&mut bytes)
+                .is_err()
+                || bytes.len() as u64 > limits.raw_bytes
+            {
+                return 0;
+            }
             decode_ignore(&bytes)
         }
     };

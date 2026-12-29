@@ -491,6 +491,7 @@ pub fn run(a: &Args, out: &mut Output) -> Result<()> {
         let detection = if !has_path {
             Ok(json!({}))
         } else if incremental {
+            let _scan = crate::fsutil::begin_scan(&target);
             detector.detect_incremental(&target, &manifest_path, "both", &opts)
         } else {
             detector.detect(&target, &opts)

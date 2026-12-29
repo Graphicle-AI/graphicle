@@ -5,7 +5,7 @@ use crate::{graph::Graph, python_compat};
 use serde_json::{Map, Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::{LazyLock, Mutex},
+    sync::{LazyLock, Mutex, OnceLock},
 };
 use unicode_normalization::{UnicodeNormalization, char::canonical_combining_class};
 pub static CONSTANTS: LazyLock<Value> =
@@ -394,6 +394,10 @@ pub struct SearchIndex {
     grams: Postings,
     short: BTreeMap<String, Vec<usize>>,
     texts: Vec<NodeText>,
+    folded_sources: BTreeSet<String>,
+    /// The words of every id and label, collected on first use: one lookup
+    /// needs them, and a large graph has many.
+    known_tokens: OnceLock<hashbrown::HashSet<String, crate::graph::FastState>>,
     traversal: Mutex<Option<std::sync::Arc<Graph>>>,
     /// `shortest_path` adjacency, directed and undirected, built on first use.
     /// Directed, undirected, and directed with the command line's
@@ -437,6 +441,7 @@ impl SearchIndex {
         let mut grams = Postings::default();
         let mut short = BTreeMap::<String, Vec<usize>>::new();
         let mut texts = Vec::with_capacity(n);
+        let mut folded_sources = BTreeSet::new();
         for (i, (node, (keys, whole))) in per_node.into_iter().enumerate() {
             for key in keys {
                 grams.entry(key).or_default().push(i);
@@ -444,12 +449,17 @@ impl SearchIndex {
             if let Some(whole) = whole {
                 short.entry(whole).or_default().push(i);
             }
+            if !node.src_lower.is_empty() {
+                folded_sources.insert(fold(&node.src_lower.replace('\\', "/")).to_lowercase());
+            }
             texts.push(node);
         }
         Self {
             grams,
             short,
             texts,
+            folded_sources,
+            known_tokens: OnceLock::new(),
             traversal: Mutex::new(None),
             paths: Mutex::new([None, None, None]),
             size: n,
@@ -508,15 +518,44 @@ impl SearchIndex {
             }
             texts.push(node);
         }
+        let mut folded_sources = BTreeSet::new();
+        for t in &texts {
+            if !t.src_lower.is_empty() {
+                folded_sources.insert(fold(&t.src_lower.replace('\\', "/")).to_lowercase());
+            }
+        }
         Self {
             grams,
             short,
             texts,
+            folded_sources,
+            known_tokens: OnceLock::new(),
             traversal: Mutex::new(None),
             paths: Mutex::new([None, None, None]),
             size: g.nodes.len(),
             idf: Mutex::new(BTreeMap::new()),
         }
+    }
+    pub fn names_source_file(&self, label: &str) -> bool {
+        let query = fold(&label.trim().replace('\\', "/")).to_lowercase();
+        if query.is_empty() {
+            return false;
+        }
+        if self.folded_sources.contains(&query) {
+            return true;
+        }
+        let suffix = format!("/{query}");
+        self.folded_sources.iter().any(|s| s.ends_with(&suffix))
+    }
+    pub fn has_known_token(&self, word: &str) -> bool {
+        self.known_tokens
+            .get_or_init(|| {
+                self.texts
+                    .iter()
+                    .flat_map(|t| tokens(&t.id).into_iter().chain(tokens(&t.label)))
+                    .collect()
+            })
+            .contains(word)
     }
     /// `traversal_view(g)` of the indexed graph, built on first use.
     pub fn traversal_view(&self, g: &Graph) -> crate::Result<std::sync::Arc<Graph>> {
@@ -546,7 +585,10 @@ impl SearchIndex {
         build: impl FnOnce() -> PathAdjacency,
     ) -> std::sync::Arc<PathAdjacency> {
         let mut slots = self.paths.lock().unwrap_or_else(|e| e.into_inner());
-        slots[slot]
+        let Some(entry) = slots.get_mut(slot) else {
+            return std::sync::Arc::new(build());
+        };
+        entry
             .get_or_insert_with(|| std::sync::Arc::new(build()))
             .clone()
     }
@@ -631,6 +673,9 @@ impl SearchIndex {
             for _ in 0..count {
                 let key = r.uvar()?;
                 let list = r.indices(nodes)?;
+                if !list.windows(2).all(|w| w[0] < w[1]) {
+                    return Err(corrupt("unsorted posting list"));
+                }
                 if grams.insert(key, list).is_some() {
                     return Err(corrupt("duplicate gram"));
                 }
@@ -643,14 +688,26 @@ impl SearchIndex {
             for _ in 0..count {
                 let key = r.string()?;
                 let list = r.indices(nodes)?;
+                if !list.windows(2).all(|w| w[0] < w[1]) {
+                    return Err(corrupt("unsorted posting list"));
+                }
                 short.insert(key, list);
             }
             Ok(short)
         })?;
+        let texts: Vec<NodeText> = texts.into_iter().flatten().collect();
+        let mut folded_sources = BTreeSet::new();
+        for t in &texts {
+            if !t.src_lower.is_empty() {
+                folded_sources.insert(fold(&t.src_lower.replace('\\', "/")).to_lowercase());
+            }
+        }
         Ok(Self {
             grams,
             short,
-            texts: texts.into_iter().flatten().collect(),
+            texts,
+            folded_sources,
+            known_tokens: OnceLock::new(),
             traversal: Mutex::new(None),
             paths: Mutex::new([None, None, None]),
             size,
@@ -711,7 +768,7 @@ impl SearchIndex {
         let mut cache = self.idf.lock().unwrap_or_else(|e| e.into_inner());
         // The words come from the questions of whoever may ask, for as long
         // as the graph is served.
-        if cache.len() > MAX_IDF_WORDS {
+        if cache.len().saturating_add(terms.len()) > MAX_IDF_WORDS {
             cache.clear();
         }
         let n = g.nodes.len().max(1) as f64;
@@ -1283,6 +1340,14 @@ mod index_tests {
                 .unwrap();
         }
         g
+    }
+
+    #[test]
+    fn the_known_words_are_collected_on_first_use() {
+        let index = SearchIndex::new(&sample(7));
+        assert!(index.known_tokens.get().is_none());
+        assert!(index.has_known_token("n3"));
+        assert!(!index.has_known_token("absent"));
     }
 
     #[test]

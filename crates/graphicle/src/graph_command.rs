@@ -23,8 +23,8 @@ pub const NOT_STARTED: i32 = 126;
 
 /// The engine's arguments when the command line `args` (the program name
 /// first) is `graphicle graph …`: the words after `graph`. The global
-/// options `--data-dir` and `--config` may come before `graph`; the engine
-/// does not read them. `None` for any other command line.
+/// options `--data-dir`, `--config`, and `--read-only` may come before
+/// `graph`; the engine does not read them. `None` for any other command line.
 pub fn requested(args: &[OsString]) -> Option<&[OsString]> {
     let mut i = 1;
     while let Some(word) = args.get(i) {
@@ -32,6 +32,7 @@ pub fn requested(args: &[OsString]) -> Option<&[OsString]> {
         match word {
             "graph" => return Some(&args[i + 1..]),
             "--data-dir" | "--config" => i += 2,
+            "--read-only" => i += 1,
             _ if word.starts_with("--data-dir=") || word.starts_with("--config=") => i += 1,
             _ => return None,
         }
@@ -98,29 +99,39 @@ pub fn data_dir_of(args: &[OsString]) -> Option<PathBuf> {
 }
 
 /// The store at `directory`, opened to read under the saved local session
-/// without creating, migrating or writing anything, and that session's
-/// principal.
-fn read_only(directory: &Path) -> Option<(crate::db::Connection, crate::store::Principal)> {
+/// without creating, migrating or writing anything, and queried inside a
+/// read-only snapshot (`store.read`).
+fn read_only<T>(
+    directory: &Path,
+    f: impl FnOnce(&crate::db::Connection, &crate::store::Principal) -> Option<T>,
+) -> Option<T> {
     let session = directory.join("local-session.json");
     if session.is_symlink() {
         return None;
     }
-    let store = crate::store::Store::existing(directory).ok()??;
+    let store = if crate::db::read_only() {
+        crate::store::Store::open(directory).ok()?
+    } else {
+        crate::store::Store::existing(directory).ok()??
+    };
     let bytes = std::fs::read(&session).ok().filter(|b| b.len() <= 8192)?;
     let session: crate::local::Session = serde_json::from_slice(&bytes).ok()?;
-    let db = store.connect().ok()?;
-    db.busy_timeout(std::time::Duration::from_millis(200))
-        .ok()?;
-    // SQLite: refuse any write on this connection.
-    db.pragma_update(None, "query_only", true).ok()?;
-    let principal = crate::store::authorize_hash(
-        &db,
-        &session.workspace,
-        &graphicle_memory::text::sha256(session.capability.as_bytes()),
-        "read",
-    )
-    .ok()?;
-    Some((db, principal))
+    store
+        .read(|db| {
+            let _ = db.busy_timeout(std::time::Duration::from_millis(200));
+            let principal = match crate::store::authorize_hash(
+                db,
+                &session.workspace,
+                &graphicle_memory::text::sha256(session.capability.as_bytes()),
+                "read",
+            ) {
+                Ok(p) => p,
+                Err(_) => return Ok(None),
+            };
+            Ok(f(db, &principal))
+        })
+        .ok()
+        .flatten()
 }
 
 /// The name of project `id`.
@@ -135,10 +146,11 @@ fn project_name(db: &crate::db::Connection, id: &str) -> Option<String> {
 /// in the store at `directory`, read under the saved local session without
 /// creating, migrating or writing anything.
 pub fn project_of_folder(directory: &Path, folder: &Path) -> Option<(String, String)> {
-    let (db, principal) = read_only(directory)?;
-    let found = crate::folders::project_for_path(&db, &principal, folder).ok()??;
-    let name = project_name(&db, &found.id)?;
-    Some((found.id, name))
+    read_only(directory, |db, principal| {
+        let found = crate::folders::project_for_path(db, principal, folder).ok()??;
+        let name = project_name(db, &found.id)?;
+        Some((found.id, name))
+    })
 }
 
 /// A folder whose project has a code graph, for the guard hooks of `connect
@@ -170,63 +182,64 @@ pub fn project_with_graph(
     folder: &Path,
     file: Option<&Path>,
 ) -> Option<GraphFolder> {
-    let (db, principal) = read_only(directory)?;
-    let found = crate::folders::project_for_path(&db, &principal, folder).ok()??;
-    let built = db
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM gf_symbol_state WHERE repository_id=?)",
-            [&found.id],
-            |row| row.get::<_, bool>(0),
-        )
-        .unwrap_or(false);
-    let symbol = if built {
-        db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM gf_symbol_heads WHERE repository_id=?)",
-            [&found.id],
-            |row| row.get::<_, bool>(0),
-        )
-        .ok()?
-    } else {
-        let mut select = db
-            .prepare(
-                "SELECT attributes FROM gf_nodes WHERE repository_id=? AND owner<>'' AND valid_to_episode IS NULL",
+    read_only(directory, |db, principal| {
+        let found = crate::folders::project_for_path(db, principal, folder).ok()??;
+        let built = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM gf_symbol_state WHERE repository_id=?)",
+                [&found.id],
+                |row| row.get::<_, bool>(0),
             )
-            .ok()?;
-        let mut rows = select.query([&found.id]).ok()?;
-        let mut symbol = false;
-        while let Some(row) = rows.next().ok()? {
-            let text: String = row.get(0).ok()?;
-            if serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&text)
-                .is_ok_and(|attributes| crate::code_graph_arm::code_symbol(&attributes))
-            {
-                symbol = true;
-                break;
-            }
-        }
-        symbol
-    };
-    if !symbol {
-        return None;
-    }
-    let covers = match file {
-        None => true,
-        Some(file) => {
-            let file = file.canonical().unwrap_or_else(|_| file.to_path_buf());
-            file.strip_prefix(&found.folder).ok().is_some_and(|relative| {
-                let relative = relative.to_string_lossy().replace('\\', "/");
-                db.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM gf_nodes WHERE repository_id=? AND owner=? AND valid_to_episode IS NULL)",
-                    [&found.id, &relative],
-                    |row| row.get::<_, bool>(0),
+            .unwrap_or(false);
+        let symbol = if built {
+            db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM gf_symbol_heads WHERE repository_id=?)",
+                [&found.id],
+                |row| row.get::<_, bool>(0),
+            )
+            .ok()?
+        } else {
+            let mut select = db
+                .prepare(
+                    "SELECT attributes FROM gf_nodes WHERE repository_id=? AND owner<>'' AND valid_to_episode IS NULL",
                 )
-                .unwrap_or(false)
-            })
+                .ok()?;
+            let mut rows = select.query([&found.id]).ok()?;
+            let mut symbol = false;
+            while let Some(row) = rows.next().ok()? {
+                let text: String = row.get(0).ok()?;
+                if serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&text)
+                    .is_ok_and(|attributes| crate::code_graph_arm::code_symbol(&attributes))
+                {
+                    symbol = true;
+                    break;
+                }
+            }
+            symbol
+        };
+        if !symbol {
+            return None;
         }
-    };
-    Some(GraphFolder {
-        name: project_name(&db, &found.id)?,
-        root: found.folder,
-        covers,
+        let covers = match file {
+            None => true,
+            Some(file) => {
+                let file = file.canonical().unwrap_or_else(|_| file.to_path_buf());
+                file.strip_prefix(&found.folder).ok().is_some_and(|relative| {
+                    let relative = relative.to_string_lossy().replace('\\', "/");
+                    db.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM gf_nodes WHERE repository_id=? AND owner=? AND valid_to_episode IS NULL)",
+                        [&found.id, &relative],
+                        |row| row.get::<_, bool>(0),
+                    )
+                    .unwrap_or(false)
+                })
+            }
+        };
+        Some(GraphFolder {
+            name: project_name(db, &found.id)?,
+            root: found.folder,
+            covers,
+        })
     })
 }
 
@@ -246,7 +259,9 @@ pub fn project_note(name: &str, id: &str, serve: bool) -> String {
 /// The engine `graphicle graph` runs: `graphicle-graph` in the folder of
 /// `program` (the running program as it was started, then with symbolic
 /// links resolved), else in the first absolute folder of `path` (the `PATH`
-/// variable) that has one. Relative `PATH` entries are skipped.
+/// variable) that has one. Relative `PATH` entries are skipped. In `PATH` it
+/// may be a link (package managers link programs there), beside the program
+/// it is a file of its own.
 pub fn locate(program: Option<&Path>, path: Option<&OsStr>) -> Option<PathBuf> {
     let name = format!("{ENGINE}{}", std::env::consts::EXE_SUFFIX);
     let mut folders: Vec<PathBuf> = vec![];
@@ -256,23 +271,28 @@ pub fn locate(program: Option<&Path>, path: Option<&OsStr>) -> Option<PathBuf> {
             folders.extend(resolved.parent().map(Path::to_path_buf));
         }
     }
-    folders.extend(
-        path.into_iter()
-            .flat_map(std::env::split_paths)
-            .filter(|folder| folder.is_absolute()),
-    );
-    folders
+    let beside = folders
         .into_iter()
         .map(|folder| folder.join(&name))
-        .find(|candidate| runnable(candidate))
+        .filter(|candidate| !candidate.is_symlink());
+    let on_path = path
+        .into_iter()
+        .flat_map(std::env::split_paths)
+        .filter(|folder| folder.is_absolute())
+        .map(|folder| folder.join(&name));
+    beside.chain(on_path).find(|candidate| runnable(candidate))
 }
 
+/// Whether `path`, or the file its links lead to, is a program that not
+/// everyone may write.
 fn runnable(path: &Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        path.metadata()
-            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+        path.metadata().is_ok_and(|meta| {
+            let mode = meta.permissions().mode();
+            meta.is_file() && mode & 0o111 != 0 && mode & 0o002 == 0
+        })
     }
     #[cfg(not(unix))]
     {
@@ -390,6 +410,14 @@ mod tests {
             rest("graphicle --config=c.json graph graph"),
             Some(words("graph"))
         );
+        assert_eq!(
+            rest("graphicle --read-only graph query x"),
+            Some(words("query x"))
+        );
+        assert_eq!(
+            rest("graphicle --data-dir /tmp/d --read-only graph query x"),
+            Some(words("query x"))
+        );
         for line in [
             "graphicle",
             "graphicle sync graph",
@@ -444,6 +472,26 @@ mod tests {
         std::os::unix::fs::symlink(cellar.join("graphicle"), links.join("graphicle")).unwrap();
         let found = locate(Some(&links.join("graphicle")), None).unwrap();
         assert_eq!(found.canonical().unwrap(), engine.canonical().unwrap());
+    }
+
+    /// A package manager links its programs into a folder of `PATH`: the
+    /// link's target is judged.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_engine_on_path_is_found_unless_everyone_may_write_its_target() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, mode, found) in [("good", 0o755, true), ("open", 0o757, false)] {
+            let engine = install(&dir.path().join(name).join("cellar"), mode);
+            let links = dir.path().join(name).join("bin");
+            std::fs::create_dir_all(&links).unwrap();
+            let link = links.join(ENGINE);
+            std::os::unix::fs::symlink(&engine, &link).unwrap();
+            assert_eq!(
+                locate(None, Some(links.as_os_str())),
+                found.then_some(link),
+                "{name}"
+            );
+        }
     }
 
     #[cfg(unix)]

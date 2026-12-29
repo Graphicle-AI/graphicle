@@ -109,6 +109,7 @@ runs:
       if: steps.gate.outputs.run == 'true'
       shell: bash
       env:
+        GRAPHICLE_IGNORE_DB_PROFILES: "1"
         MODEL_API_KEY: ${{ inputs.model-api-key }}
         MODEL: ${{ inputs.model }}
         PRICE: ${{ inputs.price }}

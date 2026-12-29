@@ -4,11 +4,11 @@
 use crate::{
     Result,
     build::Diagnostics,
-    transcribe::{self, SpeechEngine, Transcript},
+    transcribe::{self, Downloader, SpeechEngine, Transcript},
 };
 use serde_json::{Value, json};
 use std::{
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 
@@ -61,6 +61,12 @@ impl SpeechEngine for RequireExecution {
         )
     }
 }
+struct RequireDownloadExecution;
+impl Downloader for RequireDownloadExecution {
+    fn download(&self, _: &str, _: &Path, _: &mut Diagnostics) -> Result<PathBuf> {
+        Err("Audio download execution requires execute=true".into())
+    }
+}
 pub fn dispatch(r: &Value) -> Result<Value> {
     let env = r["env"]
         .as_object()
@@ -81,6 +87,9 @@ pub fn dispatch(r: &Value) -> Result<Value> {
         runtime.speech = replay.clone();
     } else if r["execute"] != true {
         runtime.speech = Arc::new(RequireExecution);
+    }
+    if r["execute"] != true {
+        runtime.downloader = Arc::new(RequireDownloadExecution);
     }
     let mut d = Diagnostics::default();
     let path = || r["path"].as_str().ok_or("Expected path");

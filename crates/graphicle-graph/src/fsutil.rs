@@ -385,14 +385,95 @@ pub(crate) fn scan_root_holding(path: &Path, real: Option<&Path>) -> Option<Path
 pub fn read_local(path: &Path) -> io::Result<Vec<u8>> {
     use std::io::Read;
     let mut file = open_local(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
     let mut bytes = Vec::new();
     // A size hint only: a sparse or lying size that cannot be allocated is
     // no reason to abort (`read_to_end` reports running out of memory).
-    let _ = bytes.try_reserve_exact(
-        file.metadata()
-            .map_or(0, |m| usize::try_from(m.len()).unwrap_or(0)),
-    );
+    let _ = bytes.try_reserve_exact(usize::try_from(meta.len()).unwrap_or(0));
     file.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// Read up to `max_bytes` from a regular local file without following symlinks
+/// at the leaf, inside an active scan root, or remote/network paths, failing
+/// with `InvalidData` if larger.
+pub fn read_local_bounded(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
+    if !may_follow(path) {
+        return Err(refused());
+    }
+    let abs = crate::detect_ignore::absolute_lexical(path);
+    if let Some(root) = scan_root_of(&abs) {
+        let skip = root.components().count();
+        let mut cur = PathBuf::new();
+        for (idx, part) in abs.components().enumerate() {
+            cur.push(part);
+            if idx >= skip
+                && matches!(part, Component::Normal(_))
+                && std::fs::symlink_metadata(&cur).is_ok_and(|m| m.file_type().is_symlink())
+            {
+                return Err(refused());
+            }
+        }
+    }
+    let lmeta = std::fs::symlink_metadata(path)?;
+    if lmeta.file_type().is_symlink() {
+        return Err(refused());
+    }
+    if !lmeta.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    read_bounded(open_no_follow(path)?, max_bytes)
+}
+
+/// [`read_local_bounded`] for a source file of a scan: a link is followed
+/// when what it names lies inside the scan root, as detection lists such a
+/// file. Any other link is refused.
+pub fn read_source_bounded(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
+    if !may_follow(path) {
+        return Err(refused());
+    }
+    let real = resolve_missing(path)?;
+    let abs = crate::detect_ignore::absolute_lexical(path);
+    let inside = scan_root_holding(&abs, Some(&real))
+        .and_then(|root| resolve_missing(&root).ok())
+        .is_some_and(|root| real.starts_with(root));
+    if inside {
+        return read_bounded(open_no_follow(&real)?, max_bytes);
+    }
+    read_local_bounded(path, max_bytes)
+}
+
+/// Up to `max_bytes` of the regular file `file`, failing with `InvalidData`
+/// if it is larger.
+fn read_bounded(file: std::fs::File, max_bytes: u64) -> io::Result<Vec<u8>> {
+    use std::io::Read;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    let mut bytes = Vec::new();
+    let hint = usize::try_from(meta.len().min(max_bytes)).unwrap_or(0);
+    let _ = bytes.try_reserve_exact(hint);
+    let limit = max_bytes.saturating_add(1);
+    file.take(limit).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("file exceeds maximum size of {max_bytes} bytes"),
+        ));
+    }
     Ok(bytes)
 }
 
@@ -592,8 +673,15 @@ pub fn read_text_no_follow(path: &Path) -> io::Result<String> {
     if is_link(path) {
         return Err(refused());
     }
+    let mut file = open_no_follow_unchecked(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
     let mut text = String::new();
-    open_no_follow_unchecked(path)?.read_to_string(&mut text)?;
+    file.read_to_string(&mut text)?;
     Ok(text)
 }
 
@@ -1736,5 +1824,24 @@ mod resolve_tests {
         let inside = dir.path().join("none/x/../link/pkg");
         let kept = resolve_missing(dir.path()).unwrap().join("none/link/pkg");
         assert_eq!(kept, resolve_missing(&inside).unwrap());
+    }
+
+    #[test]
+    fn read_local_bounded_enforces_size_limit_and_refuses_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let small = dir.path().join("small.txt");
+        let big = dir.path().join("big.txt");
+        std::fs::write(&small, b"hello").unwrap();
+        std::fs::write(&big, vec![b'a'; 64]).unwrap();
+        assert_eq!(read_local_bounded(&small, 5).unwrap(), b"hello");
+        let err = read_local_bounded(&big, 16).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link.txt");
+            std::os::unix::fs::symlink(&small, &link).unwrap();
+            assert!(read_local_bounded(&link, 1024).is_err());
+        }
+        assert!(read_local_bounded(dir.path(), 1024).is_err());
     }
 }

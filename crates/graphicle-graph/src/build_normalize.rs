@@ -738,21 +738,37 @@ pub fn qualify_csharp_method_labels_in_nodes(nodes: &mut [Value], edges: &[Value
     }
 }
 pub fn infer_merge_root(path: &Path, output_name: &str) -> Option<PathBuf> {
-    let parent = path.parent().unwrap_or(Path::new("."));
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
     let marker = parent.join(".graphicle_root");
-    // The marker can come with the repository: a folder it names on another
-    // machine, or through a link to one, is not looked at
-    // (GHSA-g6c9-j4vm-mwq4).
-    if let Some(root) = stored_paths::root_marker(parent)
-        && stored_paths::Home::of(parent).is_dir(&root)
-    {
-        return fsutil::resolve_missing(&root).ok();
+    let named_output = parent.file_name().is_some_and(|n| n == output_name);
+    let above = parent
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    // The marker can come with the repository: in the project's own output
+    // folder it may name a folder of the project only. An output folder the
+    // user keeps elsewhere (an absolute GRAPHICLE_OUT, another graph path)
+    // names the project it belongs to. A folder on another machine is not
+    // looked at in either (GHSA-g6c9-j4vm-mwq4).
+    let project = crate::cli_commands::project_of_output(path).or_else(|| {
+        (named_output && output_name != paths::OUT_DIR_NAME.as_str()).then(|| above.to_path_buf())
+    });
+    let recorded = match &project {
+        Some(project) => crate::cli_commands::read_confined_root_marker(&marker, project)
+            .filter(|root| stored_paths::Home::of(parent).admits(root)),
+        None => stored_paths::root_marker(parent),
+    };
+    if recorded.is_some() {
+        return recorded;
     }
-    if parent.file_name().is_some_and(|n| n == output_name)
+    if named_output
         || stored_paths::present(&marker)
         || stored_paths::present(&parent.join("manifest.json"))
     {
-        return fsutil::resolve_missing(parent.parent().unwrap_or(Path::new("."))).ok();
+        return fsutil::resolve_missing(above).ok();
     }
     None
 }
@@ -946,7 +962,8 @@ pub fn has_global_id(node: &Value) -> bool {
 /// that offset (`sub`). `None` when there is no offset: no marker, an
 /// absolute marker, `.`, or a path leaving the cwd.
 pub fn legacy_id_source_prefix(graph_path: &Path) -> Option<String> {
-    let bytes = std::fs::read(graph_path.parent()?.join(".graphify_root")).ok()?;
+    let marker = graph_path.parent()?.join(".graphify_root");
+    let bytes = fsutil::read_local_bounded(&marker, 64 * 1024).ok()?;
     let text = String::from_utf8(bytes).ok()?;
     let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
     let text = text.trim().replace('\\', "/");
@@ -1340,4 +1357,83 @@ pub(crate) fn repair_extraction_field_types<E: crate::record::EdgeItem>(
              and {dropped_edges} edge(s), repaired {repaired} field(s)."
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::infer_merge_root;
+    use std::fs;
+
+    #[test]
+    fn an_output_folder_outside_the_project_keeps_its_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let top = dir.path().canonicalize().unwrap();
+        let (proj, out) = (top.join("work/proj"), top.join("graphs/proj"));
+        fs::create_dir_all(&proj).unwrap();
+        fs::create_dir_all(&out).unwrap();
+        let gp = out.join("graph.json");
+        fs::write(&gp, "{}").unwrap();
+        let marker = out.join(".graphicle_root");
+        fs::write(&marker, proj.display().to_string()).unwrap();
+        assert_eq!(infer_merge_root(&gp, ".graphicle"), Some(proj.clone()));
+        assert_eq!(crate::cli_commands::graph_root_for(&gp), proj);
+        // Not a folder that is gone, nor one on another machine.
+        for bad in [
+            top.join("gone").display().to_string(),
+            "//attacker-host/share/proj".to_string(),
+        ] {
+            fs::write(&marker, &bad).unwrap();
+            assert_eq!(
+                infer_merge_root(&gp, ".graphicle"),
+                Some(top.join("graphs")),
+                "{bad}"
+            );
+            assert_eq!(crate::cli_commands::graph_root_for(&gp), out, "{bad}");
+        }
+    }
+
+    #[test]
+    fn infer_merge_root_confines_marker_inside_default_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let top = dir.path().canonicalize().unwrap();
+        let proj = top.join("proj");
+        let out = proj.join(".graphicle");
+        let sub = proj.join("packages/app");
+        let outside = top.join("outside");
+        fs::create_dir_all(&out).unwrap();
+        fs::create_dir_all(&sub).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let gp = out.join("graph.json");
+        fs::write(&gp, "{}").unwrap();
+
+        fs::write(
+            out.join(".graphicle_root"),
+            format!("\u{feff}{}\n", sub.display()),
+        )
+        .unwrap();
+        assert_eq!(infer_merge_root(&gp, ".graphicle"), Some(sub));
+
+        for bad in [
+            outside.display().to_string(),
+            format!("{}/../outside", proj.display()),
+            "//attacker-host/share/proj".to_string(),
+            "x".repeat(4097),
+        ] {
+            fs::write(out.join(".graphicle_root"), &bad).unwrap();
+            assert_eq!(
+                infer_merge_root(&gp, ".graphicle"),
+                Some(proj.clone()),
+                "bad marker: {bad}"
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            let link_out = proj.join("link_escape");
+            std::os::unix::fs::symlink(&outside, &link_out).unwrap();
+            fs::write(out.join(".graphicle_root"), "link_escape").unwrap();
+            assert_eq!(infer_merge_root(&gp, ".graphicle"), Some(proj));
+        }
+    }
 }

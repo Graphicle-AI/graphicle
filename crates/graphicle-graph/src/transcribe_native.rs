@@ -4,10 +4,9 @@
 use crate::{
     Result,
     build::Diagnostics,
-    llm_config, process, security,
+    fsutil, llm_config, process, security,
     transcribe::{Downloader, Environment, SpeechEngine, Transcript},
 };
-use security::Transport;
 use serde_json::Value;
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
@@ -31,7 +30,28 @@ pub fn cached_audio(url: &str, out: &Path) -> Option<PathBuf> {
     [".m4a", ".opus", ".mp3", ".ogg", ".wav", ".webm"]
         .iter()
         .map(|ext| out.join(format!("{stem}{ext}")))
-        .find(|p| p.exists())
+        .find(|p| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file()))
+}
+fn ensure_safe_download_dir(out: &Path) -> Result<()> {
+    if fsutil::chosen_folder_leads_away(out) {
+        return Err("OSError: refusing to use remote download directory".into());
+    }
+    if !out.is_absolute() {
+        if out
+            .ancestors()
+            .take_while(|p| !p.as_os_str().is_empty())
+            .any(fsutil::is_link)
+        {
+            return Err("OSError: refusing to use symlinked download directory".into());
+        }
+    } else if fsutil::is_link(out) {
+        return Err("OSError: refusing to use symlinked download directory".into());
+    }
+    std::fs::create_dir_all(out).map_err(|e| format!("OSError: {e}"))?;
+    if fsutil::is_link(out) || fsutil::chosen_folder_leads_away(out) {
+        return Err("OSError: refusing to use symlinked or remote download directory".into());
+    }
+    Ok(())
 }
 pub struct NativeDownloader {
     pub env: Environment,
@@ -48,7 +68,7 @@ impl Downloader for NativeDownloader {
         let executable = llm_config::executable(configured, &self.env).ok_or(
             "ImportError: URL audio download requires the yt-dlp executable. Install yt-dlp or set GRAPHICLE_YT_DLP."
         )?;
-        std::fs::create_dir_all(out).map_err(|e| format!("OSError: {e}"))?;
+        ensure_safe_download_dir(out)?;
         if let Some(path) = cached_audio(url, out) {
             d.stdout.push(format!(
                 "  cached audio: {}",
@@ -57,19 +77,40 @@ impl Downloader for NativeDownloader {
             return Ok(path);
         }
         let stem = audio_stem(url);
-        let template = std::path::absolute(out)
-            .map_err(|e| format!("OSError: {e}"))?
-            .join(format!("{stem}.%(ext)s"));
+        let template = format!("{stem}.%(ext)s");
+        let max_bytes = llm_config::resolve_nonnegative(
+            &self.env,
+            "GRAPHICLE_MAX_AUDIO_DOWNLOAD_BYTES",
+            512 * 1024 * 1024,
+            true,
+        )
+        .max(1024 * 1024);
         d.stdout.push(format!(
             "  downloading audio: {} ...",
-            url.chars().take(80).collect::<String>()
+            security::redact_url(url)
+                .chars()
+                .take(80)
+                .collect::<String>()
         ));
         // Not in the working folder: on Windows the helpers yt-dlp starts by
         // name would be looked for there first (see `agent_cli`).
         let executable = std::path::absolute(executable).map_err(|e| format!("OSError: {e}"))?;
+        let resolved_out = fsutil::resolve_missing(out).map_err(|e| format!("OSError: {e}"))?;
         let place = crate::agent_cli::Place::new().map_err(|e| format!("OSError: {e}"))?;
         let mut command = Command::new(executable);
         place.enter(&mut command);
+        for key in [
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "NO_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+            "no_proxy",
+        ] {
+            command.env_remove(key);
+        }
         let result = process::capture(
             command
                 .args([
@@ -78,23 +119,29 @@ impl Downloader for NativeDownloader {
                     "--no-warnings",
                     "--no-progress",
                     "--no-playlist",
-                    "--format",
-                    "bestaudio[ext=m4a]/bestaudio/best",
-                    "--output",
+                    "--proxy",
+                    "",
+                    "--max-filesize",
                 ])
-                .arg(&template)
-                .args(["--print-json", "--no-simulate", "--", url]),
+                .arg(max_bytes.to_string())
+                .args(["--format", "bestaudio[ext=m4a]/bestaudio/best", "--paths"])
+                .arg(&resolved_out)
+                .args([
+                    "--output",
+                    &template,
+                    "--print-json",
+                    "--no-simulate",
+                    "--",
+                    url,
+                ]),
             Duration::from_secs(900),
         )
         .map_err(|e| format!("OSError: yt-dlp: {e}"))?;
         if !result.success {
+            let err_text = security::redact_secrets(&String::from_utf8_lossy(&result.stderr));
             return Err(format!(
                 "RuntimeError: yt-dlp failed: {}",
-                String::from_utf8_lossy(&result.stderr)
-                    .trim()
-                    .chars()
-                    .take(2000)
-                    .collect::<String>()
+                err_text.trim().chars().take(2000).collect::<String>()
             )
             .into());
         }
@@ -105,35 +152,135 @@ impl Downloader for NativeDownloader {
             return Err("RuntimeError: invalid audio extension in yt-dlp metadata".into());
         }
         let path = out.join(format!("{stem}.{ext}"));
-        if path.is_file() {
+        if std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
             return Ok(path);
         }
+        let stem_dot = format!("{stem}.");
         for entry in std::fs::read_dir(out).map_err(|e| format!("OSError: {e}"))? {
-            let path = entry.map_err(|e| format!("OSError: {e}"))?.path();
-            if path
-                .file_name()
-                .is_some_and(|n| n.to_string_lossy().starts_with(&format!("{stem}.")))
-                && path.is_file()
+            let entry = entry.map_err(|e| format!("OSError: {e}"))?;
+            if !entry
+                .file_type()
+                .is_ok_and(|ft| !ft.is_symlink() && ft.is_file())
             {
-                return Ok(path);
+                continue;
             }
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !name.starts_with(&stem_dot) {
+                continue;
+            }
+            if [".part", ".ytdl", ".info.json", ".tmp", ".temp", ".txt"]
+                .iter()
+                .any(|bad| name.ends_with(bad))
+            {
+                continue;
+            }
+            return Ok(path);
         }
         Err("RuntimeError: yt-dlp reported success without a downloaded audio file".into())
     }
 }
 pub fn model_cache(env: &Environment) -> PathBuf {
-    if let Some(path) = env.get("GRAPHICLE_WHISPER_CACHE") {
+    if let Some(path) = env
+        .get("GRAPHICLE_WHISPER_CACHE")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
         return PathBuf::from(path);
     }
-    let base = env
+    let xdg = env
         .get("XDG_CACHE_HOME")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            env.get("HOME")
-                .or_else(|| env.get("USERPROFILE"))
-                .map_or_else(std::env::temp_dir, |p| Path::new(p).join(".cache"))
-        });
-    base.join("graphicle").join("whisper")
+        .filter(|p| p.is_absolute());
+    if let Some(base) = xdg {
+        return base.join("graphicle").join("whisper");
+    }
+    let home = env
+        .get("HOME")
+        .or_else(|| env.get("USERPROFILE"))
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(Path::new)
+        .filter(|p| p.is_absolute());
+    if let Some(home) = home {
+        return home.join(".cache").join("graphicle").join("whisper");
+    }
+    shared_temp_cache()
+}
+fn shared_temp_cache() -> PathBuf {
+    #[cfg(unix)]
+    {
+        std::env::temp_dir().join(format!("graphicle-whisper-{}", nix::unistd::geteuid()))
+    }
+    #[cfg(not(unix))]
+    {
+        std::env::temp_dir().join("graphicle-whisper")
+    }
+}
+fn create_private_dir(dir: &Path) -> Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    match builder.create(dir) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(format!("OSError: {e}").into()),
+    }
+}
+/// The cache in the shared temporary folder, used where no home folder is
+/// known, is a folder of this user's own that others cannot write in.
+fn check_shared_temp_cache(dir: &Path) -> Result<()> {
+    let meta = std::fs::symlink_metadata(dir).map_err(|e| format!("OSError: {e}"))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(format!(
+            "OSError: refusing symlink or non-directory Whisper cache {}",
+            dir.display()
+        )
+        .into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.uid() != nix::unistd::geteuid().as_raw() {
+            return Err(format!(
+                "OSError: refusing Whisper cache directory not owned by current user: {}",
+                dir.display()
+            )
+            .into());
+        }
+        if meta.mode() & 0o077 != 0 {
+            return Err(format!(
+                "OSError: refusing overly permissive Whisper cache directory: {}",
+                dir.display()
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+/// Make the cache folder. One the user has may be a link, shared with a
+/// group or owned by another user: every model in it is taken only when its
+/// SHA-256 is the pinned one.
+fn ensure_cache_dir(dir: &Path) -> Result<()> {
+    if fsutil::chosen_folder_leads_away(dir) {
+        return Err("OSError: refusing remote Whisper cache directory".into());
+    }
+    if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(|e| format!("OSError: {e}"))?;
+    }
+    create_private_dir(dir)?;
+    if dir == shared_temp_cache() {
+        check_shared_temp_cache(dir)?;
+    }
+    Ok(())
 }
 fn catalogue_name(name: &str) -> &str {
     match name {
@@ -143,24 +290,28 @@ fn catalogue_name(name: &str) -> &str {
     }
 }
 pub fn model_path(name: &str, env: &Environment) -> Result<PathBuf> {
-    let named = Path::new(name);
-    let name = catalogue_name(name);
-    let entry = &MODELS["models"][name];
+    let catalogue = catalogue_name(name);
+    let entry = &MODELS["models"][catalogue];
     if entry.is_null() {
-        // A file is taken only where no model has that name: one called
-        // `base` in the working folder does not stand in for the model.
-        if named.is_file() {
-            return Ok(named.to_path_buf());
+        let path = Path::new(name);
+        if (name.contains(std::path::MAIN_SEPARATOR) || name.contains('/'))
+            && fsutil::open_local(path).is_ok_and(|f| f.metadata().is_ok_and(|m| m.is_file()))
+        {
+            return Ok(path.to_path_buf());
         }
         return Err(format!(
-            "ValueError: unknown native Whisper model {name:?}; use a model name or a local GGML .bin file"
+            "ValueError: unknown native Whisper model {catalogue:?}; use a model name or a local GGML .bin file"
         ).into());
     }
+    let name = catalogue;
     let directory = model_cache(env);
     let path = directory.join(format!("ggml-{name}.bin"));
     let expected_bytes = entry["bytes"].as_u64().unwrap();
     let expected_hash = entry["sha256"].as_str().unwrap();
-    if path.is_file() {
+    if directory == shared_temp_cache() && std::fs::symlink_metadata(&directory).is_ok() {
+        check_shared_temp_cache(&directory)?;
+    }
+    if std::fs::symlink_metadata(&path).is_ok() {
         verify_model(&path, expected_bytes, expected_hash)?;
         return Ok(path);
     }
@@ -170,7 +321,7 @@ pub fn model_path(name: &str, env: &Environment) -> Result<PathBuf> {
             path.display()
         ).into());
     }
-    std::fs::create_dir_all(&directory).map_err(|e| format!("OSError: {e}"))?;
+    ensure_cache_dir(&directory)?;
     let url = format!(
         "https://huggingface.co/{}/resolve/{}/ggml-{name}.bin",
         MODELS["repository"].as_str().unwrap(),
@@ -182,12 +333,19 @@ pub fn model_path(name: &str, env: &Environment) -> Result<PathBuf> {
     temp.as_file_mut()
         .sync_all()
         .map_err(|e| format!("OSError: {e}"))?;
-    temp.persist(&path).map_err(|e| format!("OSError: {e}"))?;
+    if let Err(err) = temp.persist(&path) {
+        if std::fs::symlink_metadata(&path).is_ok()
+            && verify_model(&path, expected_bytes, expected_hash).is_ok()
+        {
+            return Ok(path);
+        }
+        return Err(format!("OSError: {}", err.error).into());
+    }
     Ok(path)
 }
-fn verify_model(path: &Path, bytes: u64, hash: &str) -> Result<()> {
-    let mut file = std::fs::File::open(path).map_err(|e| format!("OSError: {e}"))?;
-    if file.metadata().map_err(|e| format!("OSError: {e}"))?.len() != bytes {
+fn verify_model_file(file: &mut std::fs::File, path: &Path, bytes: u64, hash: &str) -> Result<()> {
+    let meta = file.metadata().map_err(|e| format!("OSError: {e}"))?;
+    if !meta.is_file() || meta.len() != bytes {
         return Err(format!(
             "ValueError: cached Whisper model {} has the wrong size; remove the damaged cache file",
             path.display()
@@ -196,6 +354,7 @@ fn verify_model(path: &Path, bytes: u64, hash: &str) -> Result<()> {
     }
     let mut digest = Sha256::new();
     let mut buffer = [0u8; 65536];
+    let mut total = 0u64;
     loop {
         let n = file
             .read(&mut buffer)
@@ -203,9 +362,17 @@ fn verify_model(path: &Path, bytes: u64, hash: &str) -> Result<()> {
         if n == 0 {
             break;
         }
+        total += n as u64;
+        if total > bytes {
+            return Err(format!(
+                "ValueError: cached Whisper model {} has the wrong size; remove the damaged cache file",
+                path.display()
+            )
+            .into());
+        }
         digest.update(&buffer[..n]);
     }
-    if format!("{:x}", digest.finalize()) != hash {
+    if total != bytes || format!("{:x}", digest.finalize()) != hash {
         return Err(format!(
             "ValueError: cached Whisper model {} failed SHA-256 verification",
             path.display()
@@ -214,64 +381,85 @@ fn verify_model(path: &Path, bytes: u64, hash: &str) -> Result<()> {
     }
     Ok(())
 }
+fn verify_model(path: &Path, bytes: u64, hash: &str) -> Result<()> {
+    let mut file = fsutil::open_local(path).map_err(|e| format!("OSError: {e}"))?;
+    verify_model_file(&mut file, path, bytes, hash)
+}
 fn download_model(url: &str, bytes: u64, hash: &str, target: &mut impl Write) -> Result<()> {
-    let resolver = security::SystemResolver;
-    let mut transport = security::PinnedHttpTransport;
-    let mut current = reqwest::Url::parse(url).map_err(|e| format!("ValueError: {e}"))?;
-    for _ in 0..=10 {
-        security::validate_url(current.as_str())?;
-        let address = security::resolve_and_validate(
-            current.host_str().ok_or("Missing model hostname")?,
-            current.port_or_known_default().unwrap_or(443),
-            &resolver,
-        )?;
-        let mut response = transport.get(&current, address, Duration::from_secs(1800))?;
-        if matches!(response.status, 301 | 302 | 303 | 307 | 308) {
-            current = current
-                .join(
-                    response
-                        .location
-                        .as_deref()
-                        .ok_or("Missing model redirect")?,
-                )
-                .map_err(|e| format!("ValueError: {e}"))?;
-            continue;
-        }
-        if !(200..300).contains(&response.status) {
-            return Err(format!(
-                "HTTPError: Whisper model download returned {}",
-                response.status
-            )
-            .into());
-        }
-        let mut total = 0u64;
-        let mut digest = Sha256::new();
-        let mut buffer = [0u8; 65536];
-        loop {
-            let n = response
-                .body
-                .read(&mut buffer)
-                .map_err(|e| format!("OSError: {e}"))?;
-            if n == 0 {
-                break;
-            }
-            total += n as u64;
-            if total > bytes {
-                return Err("OSError: model download exceeded its declared size".into());
-            }
-            digest.update(&buffer[..n]);
+    let mut digest = Sha256::new();
+    let total = security::safe_fetch_stream_with(
+        url,
+        bytes,
+        Duration::from_secs(1800),
+        true,
+        &security::SystemResolver,
+        &mut security::PinnedHttpTransport,
+        |chunk| {
+            digest.update(chunk);
             target
-                .write_all(&buffer[..n])
-                .map_err(|e| format!("OSError: {e}"))?;
-        }
-        if total != bytes || format!("{:x}", digest.finalize()) != hash {
-            return Err(
-                "ValueError: downloaded Whisper model failed its pinned size/SHA-256 check".into(),
-            );
-        }
-        return Ok(());
+                .write_all(chunk)
+                .map_err(|e| crate::Error::from(format!("OSError: {e}")))
+        },
+    )?;
+    if total != bytes || format!("{:x}", digest.finalize()) != hash {
+        return Err(
+            "ValueError: downloaded Whisper model failed its pinned size/SHA-256 check".into(),
+        );
     }
-    Err("HTTPError: too many model download redirects".into())
+    Ok(())
+}
+#[cfg(feature = "transcription")]
+fn load_verified_model_bytes(name: &str, env: &Environment) -> Result<Vec<u8>> {
+    let path = model_path(name, env)?;
+    let catalogue = catalogue_name(name);
+    let entry = &MODELS["models"][catalogue];
+    let file = fsutil::open_local(&path).map_err(|e| format!("OSError: {e}"))?;
+    let meta = file.metadata().map_err(|e| format!("OSError: {e}"))?;
+    if !meta.is_file() {
+        return Err(format!(
+            "OSError: Whisper model {} is not a regular file",
+            path.display()
+        )
+        .into());
+    }
+    const MAX_CUSTOM_MODEL_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+    if entry.is_null() {
+        if meta.len() > MAX_CUSTOM_MODEL_BYTES {
+            return Err("ValueError: custom Whisper model exceeds size limit".into());
+        }
+        let mut bytes = Vec::new();
+        file.take(MAX_CUSTOM_MODEL_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| format!("OSError: {e}"))?;
+        if bytes.len() as u64 > MAX_CUSTOM_MODEL_BYTES {
+            return Err("ValueError: custom Whisper model exceeds size limit".into());
+        }
+        return Ok(bytes);
+    }
+    let expected_bytes = entry["bytes"].as_u64().unwrap();
+    let expected_hash = entry["sha256"].as_str().unwrap();
+    if meta.len() != expected_bytes {
+        return Err(format!(
+            "ValueError: cached Whisper model {} has the wrong size; remove the damaged cache file",
+            path.display()
+        )
+        .into());
+    }
+    let mut bytes = Vec::new();
+    let _ = bytes.try_reserve_exact(usize::try_from(expected_bytes).unwrap_or(0));
+    file.take(expected_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("OSError: {e}"))?;
+    if bytes.len() as u64 != expected_bytes
+        || format!("{:x}", Sha256::digest(&bytes)) != expected_hash
+    {
+        return Err(format!(
+            "ValueError: cached Whisper model {} failed SHA-256 verification",
+            path.display()
+        )
+        .into());
+    }
+    Ok(bytes)
 }
 pub struct NativeSpeech {
     pub env: Environment,
@@ -283,6 +471,9 @@ struct Deadline {
 }
 #[cfg(feature = "transcription")]
 unsafe extern "C" fn deadline_reached(data: *mut std::ffi::c_void) -> bool {
+    if data.is_null() {
+        return false;
+    }
     // The immutable boxed deadline outlives the synchronous state.full call.
     let deadline = unsafe { &*data.cast::<Deadline>() };
     deadline.started.elapsed() > deadline.limit
@@ -303,13 +494,36 @@ impl SpeechEngine for NativeSpeech {
 #[cfg(feature = "transcription")]
 impl NativeSpeech {
     fn infer(&self, audio: &Path, model: &str, prompt: &str) -> Result<Transcript> {
+        use std::ffi::OsString;
+        use std::io::BufReader;
         use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
         if prompt.contains('\0') {
             return Err("ValueError: Whisper initial prompt contains a null byte".into());
         }
-        if !audio.is_file() {
+        if fsutil::is_link(audio) {
+            return Err(
+                format!("OSError: refusing symlinked audio file {}", audio.display()).into(),
+            );
+        }
+        let mut audio_file = fsutil::open_local(audio)
+            .map_err(|_| format!("FileNotFoundError: {}", audio.display()))?;
+        if !audio_file.metadata().is_ok_and(|m| m.is_file()) {
             return Err(format!("FileNotFoundError: {}", audio.display()).into());
         }
+        let mut head = [0u8; 512];
+        let head_len = audio_file.read(&mut head).unwrap_or(0);
+        let head_str = String::from_utf8_lossy(&head[..head_len]);
+        let trimmed = head_str.trim_start();
+        if trimmed.starts_with("#EXTM3U")
+            || trimmed.starts_with("<MPD")
+            || trimmed.starts_with("ffconcat")
+        {
+            return Err("ValueError: playlist/manifest media inputs are not allowed".into());
+        }
+        drop(audio_file);
+        let resolved_audio = fsutil::resolve_missing(audio).map_err(|e| format!("OSError: {e}"))?;
+        let mut file_input = OsString::from("file:");
+        file_input.push(resolved_audio.as_os_str());
         let ffmpeg = self
             .env
             .get("GRAPHICLE_FFMPEG")
@@ -329,8 +543,16 @@ impl NativeSpeech {
         // capacity fails below; it never silently becomes a shortened transcript.
         let result = process::capture(
             Command::new(executable)
-                .args(["-v", "error", "-nostdin", "-y", "-i"])
-                .arg(audio)
+                .args([
+                    "-v",
+                    "error",
+                    "-nostdin",
+                    "-y",
+                    "-protocol_whitelist",
+                    "file",
+                    "-i",
+                ])
+                .arg(&file_input)
                 .args([
                     "-vn",
                     "-ac",
@@ -351,7 +573,7 @@ impl NativeSpeech {
         if !result.success {
             return Err(format!(
                 "RuntimeError: ffmpeg failed: {}",
-                String::from_utf8_lossy(&result.stderr)
+                security::redact_secrets(&String::from_utf8_lossy(&result.stderr))
                     .trim()
                     .chars()
                     .take(2000)
@@ -359,29 +581,57 @@ impl NativeSpeech {
             )
             .into());
         }
-        let size = raw.metadata().map_err(|e| format!("OSError: {e}"))?.len();
+        let raw_file = fsutil::open_no_follow(&raw).map_err(|e| format!("OSError: {e}"))?;
+        let raw_meta = raw_file.metadata().map_err(|e| format!("OSError: {e}"))?;
+        if !raw_meta.is_file() {
+            return Err("ValueError: decoded audio is not a regular file".into());
+        }
+        let size = raw_meta.len();
         if size > limit {
             return Err("ValueError: decoded audio exceeds GRAPHICLE_MAX_AUDIO_SECONDS; no transcript was written".into());
         }
         if size == 0 {
             return Err("ValueError: audio contains no decodable samples".into());
         }
-        let bytes = std::fs::read(&raw).map_err(|e| format!("OSError: {e}"))?;
-        if bytes.len() % 4 != 0 {
+        if size % 4 != 0 {
             return Err("ValueError: invalid decoded audio".into());
         }
-        let samples: Vec<f32> = bytes
-            .chunks_exact(4)
-            .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
-            .collect();
-        if samples.iter().any(|n| !n.is_finite()) {
-            return Err("ValueError: decoded audio contains nonfinite samples".into());
+        let mut samples = Vec::new();
+        let _ = samples.try_reserve_exact(usize::try_from(size / 4).unwrap_or(0));
+        let mut reader =
+            BufReader::with_capacity(64 * 1024, raw_file.take(limit.saturating_add(4)));
+        let mut sample_buf = [0u8; 4];
+        let mut bytes_read = 0u64;
+        loop {
+            match reader.read_exact(&mut sample_buf) {
+                Ok(()) => {
+                    bytes_read += 4;
+                    if bytes_read > limit {
+                        return Err("ValueError: decoded audio exceeds GRAPHICLE_MAX_AUDIO_SECONDS; no transcript was written".into());
+                    }
+                    let sample = f32::from_le_bytes(sample_buf);
+                    if !sample.is_finite() {
+                        return Err("ValueError: decoded audio contains nonfinite samples".into());
+                    }
+                    samples.push(sample);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                    if bytes_read != size {
+                        return Err("ValueError: invalid decoded audio".into());
+                    }
+                    break;
+                }
+                Err(e) => return Err(format!("OSError: {e}").into()),
+            }
         }
-        let path = model_path(model, &self.env)?;
+        drop(reader);
+        drop(temporary);
+        let model_bytes = load_verified_model_bytes(model, &self.env)?;
         let mut context_params = WhisperContextParameters::default();
         context_params.use_gpu(false);
-        let context = WhisperContext::new_with_params(&path, context_params)
+        let context = WhisperContext::new_from_buffer_with_params(&model_bytes, context_params)
             .map_err(|e| format!("RuntimeError: could not load native Whisper model: {e}"))?;
+        drop(model_bytes);
         let mut state = context
             .create_state()
             .map_err(|e| format!("RuntimeError: {e}"))?;

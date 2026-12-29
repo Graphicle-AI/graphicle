@@ -57,7 +57,7 @@ fn go_package_clause(path: &Path) -> Option<String> {
     static PACKAGE: std::sync::LazyLock<regex::bytes::Regex> = std::sync::LazyLock::new(|| {
         regex::bytes::Regex::new(r"(?m)^\s*package\s+([A-Za-z_][A-Za-z0-9_]*)").unwrap()
     });
-    let source = crate::fsutil::read_local(path).ok()?;
+    let source = crate::fsutil::read_source_bounded(path, 64 * 1024 * 1024).ok()?;
     let clean = COMMENT.replace_all(&source, |_: &regex::bytes::Captures<'_>| {
         super::base::checkpoint();
         &b" "[..]
@@ -1662,10 +1662,25 @@ impl GoMod {
         if !crate::inputs::is_file(&gm) {
             return GoMod::Absent;
         }
-        let Some(raw) = crate::fsutil::read_local(&gm)
-            .ok()
-            .and_then(|bytes| String::from_utf8(bytes).ok())
-        else {
+        let Some(raw) = (|| -> Option<String> {
+            use std::io::Read as _;
+            const MAX_GO_MOD_BYTES: u64 = 1024 * 1024;
+            if !crate::fsutil::may_follow(&gm) {
+                return None;
+            }
+            let file = std::fs::File::open(&gm).ok()?;
+            if !file.metadata().is_ok_and(|m| m.is_file()) {
+                return None;
+            }
+            let mut bytes = Vec::new();
+            file.take(MAX_GO_MOD_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .ok()?;
+            if bytes.len() as u64 > MAX_GO_MOD_BYTES {
+                return None;
+            }
+            String::from_utf8(bytes).ok()
+        })() else {
             return GoMod::Unusable;
         };
         MODULE

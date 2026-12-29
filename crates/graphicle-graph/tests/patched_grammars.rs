@@ -3,7 +3,10 @@
 //! fix each to the state their external scanners save: DM's wrote one byte
 //! past the runtime's buffer on a deeply indented file, and Ruby's kept the
 //! length of a heredoc word in one byte. These tests pin the vendored files,
-//! and parse the files that the published scanners end the process on.
+//! and parse the files that the published scanners end the process on. The
+//! SQL, HCL, R, Erlang, Kotlin and PHP grammars are pinned the same way; their
+//! scanners carry checks of allocations and saved state and limits on
+//! repeated searches.
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -47,20 +50,34 @@ fn without(text: &str, patch: &str) -> String {
 /// recorded patch gives back the published crate's scanner.
 #[test]
 fn the_vendored_grammars_are_the_published_ones_plus_their_patches() {
-    for grammar in ["dm", "ruby"] {
+    for (grammar, scanner, parser) in [
+        ("dm", "grammar/scanner.c", "grammar/parser.c"),
+        ("ruby", "grammar/scanner.c", "grammar/parser.c"),
+        ("erlang", "grammar/scanner.c", "grammar/parser.c"),
+        ("hcl", "grammar/scanner.c", "grammar/parser.c"),
+        ("kotlin", "src/scanner.c", "src/parser.c"),
+        ("php", "common/scanner.h", "php/src/parser.c"),
+        ("r", "grammar/scanner.c", "grammar/parser.c"),
+        ("sql", "grammar/scanner.c", "grammar/parser.c"),
+    ] {
         let folder = vendor(grammar);
         let source: Value =
             serde_json::from_slice(&std::fs::read(folder.join("SOURCE.json")).unwrap()).unwrap();
         let files = source["files"].as_object().unwrap();
-        assert!(files.contains_key("grammar/parser.c") && files.contains_key("LICENSE"));
+        assert!(files.contains_key(parser) && files.contains_key("LICENSE"));
         for (name, digest) in files {
             let bytes = std::fs::read(folder.join(name)).unwrap();
             assert_eq!(sha256(&bytes), digest.as_str().unwrap(), "{grammar} {name}");
         }
-        let patched = &source["patched"]["grammar/scanner.c"];
+        let patched = &source["patched"][scanner];
         let patch =
             std::fs::read_to_string(folder.join(patched["patch"].as_str().unwrap())).unwrap();
-        let scanner = std::fs::read_to_string(folder.join("grammar/scanner.c")).unwrap();
+        assert_eq!(
+            files[patched["patch"].as_str().unwrap()],
+            patched["patch_sha256"],
+            "{grammar}"
+        );
+        let scanner = std::fs::read_to_string(folder.join(scanner)).unwrap();
         assert_eq!(
             sha256(without(&scanner, &patch).as_bytes()),
             patched["upstream_sha256"].as_str().unwrap(),

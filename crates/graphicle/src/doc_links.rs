@@ -1959,6 +1959,8 @@ enum View {
 thread_local! {
     /// How many views this thread has opened.
     static OPENED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The most documents whose texts this thread has loaded at once.
+    static LOADED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Open the resolution view of `project`'s episode, once for the documents of
@@ -1995,6 +1997,10 @@ struct Resolved {
     unavailable: BTreeSet<String>,
 }
 
+/// How many documents' texts [`compute`] loads with one query, and so holds
+/// at once.
+const PRELOADED: usize = 64;
+
 /// Resolve the mentions of the planned documents (a read-only step). The
 /// document's own project is opened when it has mentions; another project
 /// only when a mention found no candidate in its own and the other project
@@ -2012,7 +2018,9 @@ fn compute(db: &Connection, plan: &Plan) -> Resolved {
     let mut out = Resolved::default();
     let mut shared: HashSet<String> = HashSet::new();
     let mut open_for = "";
-    for document in &plan.documents {
+    let mut preloaded_end = 0;
+    let mut preloaded_blobs: Option<HashMap<String, String>> = None;
+    for (idx, document) in plan.documents.iter().enumerate() {
         let project = &plan.projects[plan.by_id[&document.project]];
         if open_for != project.id {
             shared.extend(views.keys().filter(|id| *id != open_for).cloned());
@@ -2023,11 +2031,27 @@ fn compute(db: &Connection, plan: &Plan) -> Resolved {
             }
             open_for = &project.id;
         }
+        if document.path.is_some() && idx >= preloaded_end {
+            let shas: Vec<&str> = plan.documents[idx..]
+                .iter()
+                .take(PRELOADED)
+                .take_while(|d| d.project == project.id && d.path.is_some())
+                .map(|d| d.sha.as_str())
+                .collect();
+            preloaded_end = idx + shas.len();
+            #[cfg(test)]
+            LOADED.with(|loaded| loaded.set(loaded.get().max(shas.len())));
+            // The texts of the group before go first.
+            drop(preloaded_blobs.take());
+            preloaded_blobs = crate::store::blobs_batch(db, &project.id, &shas).ok();
+        }
+        let repo_blobs = preloaded_blobs.as_ref().filter(|_| idx < preloaded_end);
         match compute_one(
             db,
             plan,
             project,
             document,
+            repo_blobs,
             &mut views,
             &mut windows,
             &mut files,
@@ -2047,17 +2071,22 @@ fn compute(db: &Connection, plan: &Plan) -> Resolved {
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compute_one(
     db: &Connection,
     plan: &Plan,
     project: &Project,
     document: &Document,
+    preloaded_blobs: Option<&HashMap<String, String>>,
     views: &mut HashMap<String, View>,
     windows: &mut HashMap<(String, String), Option<Window>>,
     files: &mut Lines,
 ) -> Result<Option<Computed>> {
     let content = match (&document.path, &document.connector) {
-        (Some(_), _) => object(db, &project.id, &document.sha)?,
+        (Some(_), _) => match preloaded_blobs {
+            Some(blobs) => blobs.get(&document.sha).cloned(),
+            None => object(db, &project.id, &document.sha)?,
+        },
         (None, Some((connector, id))) => one(
             db,
             "SELECT content FROM am_connector_docs WHERE connector_id=? AND id=?",
@@ -2434,6 +2463,8 @@ pub fn relink(
 ) -> Result<Value> {
     let (plan, resolved) = crate::phase::phase("link_documents", || {
         store.read(|db| {
+            leased(db)?;
+            let _ = crate::store::authorize_hash(db, workspace, principal, "read")?;
             let plan = plan(db, workspace)?;
             let resolved = compute(db, &plan);
             Ok((plan, resolved))
@@ -2516,14 +2547,17 @@ fn write_all(
                         params![project, document],
                     )?;
                 }
-                if let Some(first) = one(
+                for row in rows(
                     db,
-                    "SELECT id FROM repo_projects WHERE workspace_id=? ORDER BY created_at,id LIMIT 1",
+                    "SELECT id FROM repo_projects WHERE workspace_id=? ORDER BY created_at,id",
                     [workspace],
                 )? {
-                    let first = s(&first, "id");
-                    let episode = graph_projection::current_episode(db, first)?;
-                    crate::jobs::enqueue_link(db, first, &p, &episode)?;
+                    let first = s(&row, "id");
+                    if graph_projection::repo_readable(db, &p, first)? {
+                        let episode = graph_projection::current_episode(db, first)?;
+                        crate::jobs::enqueue_link(db, first, &p, &episode)?;
+                        break;
+                    }
                 }
                 return Ok(false);
             }
@@ -3534,6 +3568,161 @@ pub fn stale_mentions(
 /// and captured sessions are left out (`graphicle wiki` sends these to a
 /// model), and so are the wiki's own articles, kept in a synced folder
 /// with `--out`: an article is never an input to itself or to another.
+struct PassageDoc {
+    document_id: String,
+    path: String,
+    content: String,
+    spans: Vec<(usize, usize)>,
+}
+
+struct PassageLink {
+    doc_idx: usize,
+    passage: (usize, usize),
+    mention: String,
+    stale: bool,
+}
+
+/// Preloaded document-link passage index for one project so callers reading
+/// passages across many areas (`project_wiki::inputs`) load heads, links,
+/// blobs and passage spans once instead of per area.
+pub struct PassageNaming {
+    docs: Vec<PassageDoc>,
+    links: Vec<PassageLink>,
+    by_stable_id: HashMap<String, Vec<usize>>,
+}
+
+impl PassageNaming {
+    pub fn open(db: &Connection, project: &str, heads: &BTreeMap<String, String>) -> Result<Self> {
+        let mut raw_links = Vec::new();
+        let mut needed_shas: Vec<String> = Vec::new();
+        let mut seen_shas: HashSet<String> = HashSet::new();
+        for link in rows(
+            db,
+            "SELECT document_id,document_sha256,byte_start,mention,stable_id,stale FROM gf_doc_links \
+             WHERE repository_id=?1 AND state='linked' AND producer=?2 AND target_repository_id=?1 \
+             AND document_id LIKE 'file:%' ORDER BY document_id,byte_start,id",
+            params![project, PRODUCER],
+        )? {
+            let document = s(&link, "document_id").to_string();
+            let path = document.trim_start_matches("file:").to_string();
+            let sha = s(&link, "document_sha256").to_string();
+            if heads.get(&path) != Some(&sha) {
+                continue;
+            }
+            if seen_shas.insert(sha.clone()) {
+                needed_shas.push(sha.clone());
+            }
+            raw_links.push((
+                document,
+                path,
+                sha,
+                link["byte_start"].as_u64().unwrap_or(0) as usize,
+                s(&link, "mention").to_string(),
+                s(&link, "stable_id").to_string(),
+                link["stale"].as_str().is_some_and(|v| !v.is_empty()),
+            ));
+        }
+        let sha_refs: Vec<&str> = needed_shas.iter().map(String::as_str).collect();
+        let blobs = crate::store::blobs_batch(db, project, &sha_refs)?;
+        let mut docs: Vec<PassageDoc> = Vec::new();
+        let mut doc_index: HashMap<String, Option<usize>> = HashMap::new();
+        let mut links: Vec<PassageLink> = Vec::new();
+        let mut by_stable_id: HashMap<String, Vec<usize>> = HashMap::new();
+        for (document, path, sha, at, mention, stable_id, stale) in raw_links {
+            let doc_idx = match doc_index.get(&document) {
+                Some(&cached) => cached,
+                None => {
+                    let built = blobs
+                        .get(&sha)
+                        .filter(|content| !crate::project_wiki::is_article(content))
+                        .map(|content| {
+                            let spans = crate::doc_stale::passages(content);
+                            let idx = docs.len();
+                            docs.push(PassageDoc {
+                                document_id: document.clone(),
+                                path: path.clone(),
+                                content: content.clone(),
+                                spans,
+                            });
+                            idx
+                        });
+                    doc_index.insert(document, built);
+                    built
+                }
+            };
+            let Some(doc_idx) = doc_idx else {
+                continue;
+            };
+            let Some(passage) = crate::doc_stale::passage_at(&docs[doc_idx].spans, at) else {
+                continue;
+            };
+            let link_idx = links.len();
+            links.push(PassageLink {
+                doc_idx,
+                passage,
+                mention,
+                stale,
+            });
+            by_stable_id.entry(stable_id).or_default().push(link_idx);
+        }
+        Ok(Self {
+            docs,
+            links,
+            by_stable_id,
+        })
+    }
+
+    pub fn naming(&self, stable_ids: &BTreeSet<String>, limit: usize, chars: usize) -> Vec<Value> {
+        let mut matched: Vec<usize> = Vec::new();
+        for stable_id in stable_ids {
+            if let Some(indices) = self.by_stable_id.get(stable_id) {
+                matched.extend_from_slice(indices);
+            }
+        }
+        matched.sort_unstable();
+        matched.dedup();
+        let mut out: Vec<Value> = Vec::new();
+        let mut seen: HashMap<(usize, usize), usize> = HashMap::new();
+        for idx in matched {
+            let link = &self.links[idx];
+            let doc = &self.docs[link.doc_idx];
+            let (a, b) = link.passage;
+            if let Some(&i) = seen.get(&(link.doc_idx, a)) {
+                let item = &mut out[i];
+                if let Some(list) = item["mentions"].as_array_mut()
+                    && !list.iter().any(|m| m == &json!(link.mention))
+                {
+                    list.push(json!(link.mention));
+                }
+                if link.stale {
+                    item["stale"] = json!(true);
+                }
+                continue;
+            }
+            if out.len() >= limit {
+                continue;
+            }
+            let text: String = doc
+                .content
+                .get(a..b)
+                .unwrap_or("")
+                .chars()
+                .take(chars)
+                .collect();
+            seen.insert((link.doc_idx, a), out.len());
+            out.push(json!({
+                "document_id": doc.document_id,
+                "path": doc.path,
+                "line": line_of(&doc.content, a),
+                "mentions": [link.mention],
+                "text": text,
+                "stale": link.stale
+            }));
+        }
+        out
+    }
+}
+
 pub fn passages_naming(
     db: &Connection,
     project: &str,
@@ -3542,9 +3731,9 @@ pub fn passages_naming(
     chars: usize,
 ) -> Result<Vec<Value>> {
     let heads = crate::store::heads(db, project)?;
-    let mut out: Vec<Value> = Vec::new();
-    let mut texts: HashMap<String, Option<String>> = HashMap::new();
-    let mut seen: HashMap<(String, usize), usize> = HashMap::new();
+    let mut raw_links = Vec::new();
+    let mut needed_shas: Vec<String> = Vec::new();
+    let mut seen_shas: HashSet<String> = HashSet::new();
     for link in rows(
         db,
         "SELECT document_id,document_sha256,byte_start,mention,stable_id,stale FROM gf_doc_links \
@@ -3561,22 +3750,38 @@ pub fn passages_naming(
         if heads.get(&path) != Some(&sha) {
             continue;
         }
-        if !texts.contains_key(&document) {
-            texts.insert(document.clone(), object(db, project, &sha)?);
+        if seen_shas.insert(sha.clone()) {
+            needed_shas.push(sha.clone());
         }
-        let Some(content) = texts[&document].as_deref() else {
+        raw_links.push((
+            document,
+            path,
+            sha,
+            link["byte_start"].as_u64().unwrap_or(0) as usize,
+            s(&link, "mention").to_string(),
+            link["stale"].as_str().is_some_and(|v| !v.is_empty()),
+        ));
+    }
+    let sha_refs: Vec<&str> = needed_shas.iter().map(String::as_str).collect();
+    let blobs = crate::store::blobs_batch(db, project, &sha_refs)?;
+    type PassageSpans<'a> = (&'a str, Vec<(usize, usize)>);
+    let mut out: Vec<Value> = Vec::new();
+    let mut spans_cache: HashMap<String, Option<PassageSpans<'_>>> = HashMap::new();
+    let mut seen: HashMap<(String, usize), usize> = HashMap::new();
+    for (document, path, sha, at, mention, stale) in raw_links {
+        let entry = spans_cache.entry(document.clone()).or_insert_with(|| {
+            blobs
+                .get(&sha)
+                .map(String::as_str)
+                .filter(|content| !crate::project_wiki::is_article(content))
+                .map(|content| (content, crate::doc_stale::passages(content)))
+        });
+        let Some((content, spans)) = entry.as_ref() else {
             continue;
         };
-        if crate::project_wiki::is_article(content) {
-            continue;
-        }
-        let at = link["byte_start"].as_u64().unwrap_or(0) as usize;
-        let spans = crate::doc_stale::passages(content);
-        let Some((a, b)) = crate::doc_stale::passage_at(&spans, at) else {
+        let Some((a, b)) = crate::doc_stale::passage_at(spans, at) else {
             continue;
         };
-        let mention = s(&link, "mention").to_string();
-        let stale = link["stale"].as_str().is_some_and(|v| !v.is_empty());
         if let Some(&i) = seen.get(&(document.clone(), a)) {
             let item = &mut out[i];
             if let Some(list) = item["mentions"].as_array_mut()
@@ -4274,6 +4479,40 @@ mod tests {
             (PROJECTS..=2 * PROJECTS).contains(&opened),
             "{opened} graphs were opened for {PROJECTS} projects"
         );
+    }
+
+    /// The texts of a project's documents are held a group at a time, and
+    /// every document is still read.
+    #[test]
+    fn document_texts_are_loaded_in_groups() {
+        let unit = Unit::new();
+        let pages: Vec<(String, String)> = (0..2 * PRELOADED + 3)
+            .map(|n| {
+                (
+                    format!("docs/{n:04}.md"),
+                    format!("# Page {n}\n\nSee `parse_{n}` and `parse_header`.\n"),
+                )
+            })
+            .collect();
+        let mut files = vec![("wire.py", "def parse_header(line):\n    return line\n")];
+        files.extend(
+            pages
+                .iter()
+                .map(|(path, text)| (path.as_str(), text.as_str())),
+        );
+        unit.sync(&files);
+        unit.project();
+        LOADED.with(|loaded| loaded.set(0));
+        let resolved = unit
+            .store
+            .read(|db| {
+                let planned = plan(db, &unit.workspace)?;
+                Ok(compute(db, &planned))
+            })
+            .unwrap();
+        assert_eq!(resolved.failed, Vec::<(String, String)>::new());
+        assert_eq!(resolved.computed.len(), pages.len());
+        assert_eq!(LOADED.with(std::cell::Cell::get), PRELOADED);
     }
 
     /// Rows planned against an episode

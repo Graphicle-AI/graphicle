@@ -4,9 +4,9 @@
 use crate::Result;
 use regex::Regex;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::path::{Component, Path};
-use std::rc::Rc;
 use std::sync::OnceLock;
 use tree_sitter::{Language, Node, Parser};
 
@@ -70,14 +70,15 @@ pub fn limited_revision(limits: &Limits) -> String {
 /// The issue of a file whose declarations nest deeper, or have longer names,
 /// than [`too_nested`] allows.
 const NESTING_ISSUE: &str = "Declaration nesting limit reached";
+/// Longest single identifier name tracked in `symbols`, `scope`, or `shadowed_bindings`.
+const MAX_IDENT_BYTES: usize = 512;
 /// The longest qualified name whose declaration is entered, in bytes. Every
 /// symbol and call below it repeats the name.
 const MAX_SCOPE_BYTES: usize = 4096;
-
-/// Whether what stands below the declarations `scope` is left out.
-fn too_nested(scope: &[String]) -> bool {
-    scope.len() > 100 || scope.iter().map(String::len).sum::<usize>() > MAX_SCOPE_BYTES
-}
+/// Maximum AST nesting depth walked inside `pattern_names` / `assignment_names`.
+const MAX_PATTERN_DEPTH: usize = 32_768;
+/// Maximum AST nodes visited in one `pattern_names` call.
+const MAX_PATTERN_NODES: usize = 65_536;
 
 /// The issues of `analysis` that its [`Limits`] caused (none for an
 /// analysis within them).
@@ -154,23 +155,45 @@ fn field<'a>(node: Node<'_>, name: &str, source: &'a [u8]) -> &'a str {
 /// The names a pattern binds. The pattern's nodes wait in a list, not on the
 /// thread's stack: a pattern nests as deep as its file wants. Each node read
 /// takes one from `budget`, which bounds functions nested in the default
-/// values of each other's parameters; at none left the rest is not read.
-fn pattern_names(pattern: Node<'_>, source: &[u8], out: &mut BTreeSet<String>, budget: &mut usize) {
-    let mut waiting = vec![pattern];
-    while let Some(node) = waiting.pop() {
+/// values of each other's parameters; at none left (or past the per-pattern
+/// depth/node cap) the rest is not read and `true` is returned.
+fn pattern_names(
+    root: Node<'_>,
+    source: &[u8],
+    out: &mut BTreeSet<String>,
+    max_names: usize,
+    budget: &mut usize,
+) -> bool {
+    if max_names == 0 {
+        return false;
+    }
+    let mut stack = vec![(root, 0usize)];
+    let mut visited = 0usize;
+    let mut nesting_limited = false;
+    while let Some((node, depth)) = stack.pop() {
         if *budget == 0 {
-            return;
+            nesting_limited = true;
+            break;
         }
         *budget -= 1;
-        if matches!(
-            node.kind(),
-            "identifier" | "shorthand_property_identifier_pattern"
-        ) {
-            out.insert(value(node, source).to_string());
+        visited += 1;
+        if visited > MAX_PATTERN_NODES || depth > MAX_PATTERN_DEPTH {
+            nesting_limited = true;
+            break;
+        }
+        let kind = node.kind();
+        if matches!(kind, "identifier" | "shorthand_property_identifier_pattern") {
+            let text = value(node, source);
+            if !text.is_empty() && text.len() <= MAX_IDENT_BYTES {
+                if out.len() >= max_names && !out.contains(text) {
+                    break;
+                }
+                out.insert(text.to_string());
+            }
             continue;
         }
         if matches!(
-            node.kind(),
+            kind,
             "attribute"
                 | "member_expression"
                 | "type_annotation"
@@ -179,20 +202,26 @@ fn pattern_names(pattern: Node<'_>, source: &[u8], out: &mut BTreeSet<String>, b
         ) {
             continue;
         }
-        if let Some(inner) = ["name", "pattern", "left"]
-            .iter()
+        if let Some(pattern) = ["name", "pattern", "left"]
+            .into_iter()
             .find_map(|name| node.child_by_field_name(name))
         {
-            waiting.push(inner);
+            stack.push((pattern, depth + 1));
             continue;
         }
-        if matches!(node.kind(), "typed_parameter" | "typed_default_parameter") {
-            waiting.extend(node.named_child(0));
+        if matches!(kind, "typed_parameter" | "typed_default_parameter") {
+            if let Some(pattern) = node.named_child(0) {
+                stack.push((pattern, depth + 1));
+            }
             continue;
         }
         let mut cursor = node.walk();
-        waiting.extend(node.named_children(&mut cursor));
+        let children: Vec<_> = node.named_children(&mut cursor).collect();
+        for child in children.into_iter().rev() {
+            stack.push((child, depth + 1));
+        }
     }
+    nesting_limited
 }
 
 fn direct_token(node: Node<'_>, token: &str) -> bool {
@@ -204,25 +233,30 @@ fn direct_token(node: Node<'_>, token: &str) -> bool {
 // A reassigned module attribute is no longer an unambiguous imported callable.
 // Conservatively withhold bindings in that lexical scope; do not infer data flow.
 fn assignment_names(
-    target: Node<'_>,
+    mut node: Node<'_>,
     source: &[u8],
     out: &mut BTreeSet<String>,
+    max_names: usize,
     budget: &mut usize,
-) {
-    let mut node = target;
+) -> bool {
+    let mut depth = 0usize;
     while matches!(
         node.kind(),
         "attribute" | "member_expression" | "subscript" | "subscript_expression"
     ) {
+        depth += 1;
+        if depth > MAX_PATTERN_DEPTH {
+            return true;
+        }
         let Some(object) = node
             .child_by_field_name("object")
             .or_else(|| node.child_by_field_name("value"))
         else {
-            return;
+            return false;
         };
         node = object;
     }
-    pattern_names(node, source, out, budget);
+    pattern_names(node, source, out, max_names, budget)
 }
 
 pub fn expanded_language(path: &str) -> Option<&'static str> {
@@ -285,19 +319,62 @@ fn parse_budget_ms(content: &str) -> u64 {
     2000 + content.len() as u64 / 1000
 }
 
-/// The innermost symbol around `start..end` (the first one on ties), as the
-/// spans `(byte_start, byte_end)` of `symbols` in their order.
-fn innermost(spans: &[(u64, u64)], start: u64, end: u64) -> Option<usize> {
-    let mut best: Option<(u64, usize)> = None;
-    for (index, &(from, to)) in spans.iter().enumerate() {
-        if from <= start && to >= end {
-            let width = to - from;
-            if best.is_none_or(|(narrowest, _)| width < narrowest) {
-                best = Some((width, index));
+struct PendingCall {
+    callee: String,
+    line: usize,
+    byte_start: u64,
+    byte_end: u64,
+}
+
+/// For each call, the index of the narrowest symbol span `(byte_start, byte_end)`
+/// enclosing it (first index on ties), in `O((S + C) log S)` via sweep-line.
+fn assign_callers(spans: &[(u64, u64)], pending: &[PendingCall]) -> Vec<Option<usize>> {
+    let mut callers = vec![None; pending.len()];
+    if spans.is_empty() || pending.is_empty() {
+        return callers;
+    }
+    let mut span_order: Vec<usize> = (0..spans.len()).collect();
+    span_order.sort_by_key(|&idx| (spans[idx].0, spans[idx].1, idx));
+    let mut call_order: Vec<usize> = (0..pending.len()).collect();
+    call_order.sort_by_key(|&idx| (pending[idx].byte_start, pending[idx].byte_end, idx));
+
+    let mut active: BTreeSet<(u64, usize)> = BTreeSet::new();
+    let mut end_heap: BinaryHeap<Reverse<(u64, u64, usize)>> = BinaryHeap::new();
+    let mut span_pos = 0usize;
+
+    for call_idx in call_order {
+        let call = &pending[call_idx];
+        let start = call.byte_start;
+        let end = call.byte_end;
+        if start > end {
+            continue;
+        }
+        while span_pos < span_order.len() {
+            let idx = span_order[span_pos];
+            let (from, to) = spans[idx];
+            if from > start {
+                break;
+            }
+            span_pos += 1;
+            if to >= start {
+                let width = to - from;
+                active.insert((width, idx));
+                end_heap.push(Reverse((to, width, idx)));
             }
         }
+        while let Some(&Reverse((to, width, idx))) = end_heap.peek() {
+            if to >= start {
+                break;
+            }
+            end_heap.pop();
+            active.remove(&(width, idx));
+        }
+        callers[call_idx] = active
+            .iter()
+            .find(|&&(_, idx)| spans[idx].1 >= end)
+            .map(|&(_, idx)| idx);
     }
-    best.map(|(_, index)| index)
+    callers
 }
 
 /// The `limited` kind of an analysis: the most severe limit it reached.
@@ -398,40 +475,68 @@ fn expanded(_path: &str, content: &str, language: &str, limits: &Limits) -> Resu
     config.parse_timeout_ms = Some(parse_budget_ms(content));
     let processed = tree_sitter_language_pack::process(content, &config)
         .map_err(|e| format!("Source analysis failed: {e}"))?;
+    enum StructFrame<'a> {
+        Enter(&'a StructureItem),
+        Exit,
+    }
     let mut symbols = Vec::new();
     let mut symbols_truncated = false;
     let mut nesting_stopped = false;
-    let mut stack: Vec<(&StructureItem, String)> = processed
+    let mut scope: Vec<&str> = Vec::new();
+    let mut scope_bytes = 0usize;
+    let mut stack: Vec<StructFrame<'_>> = processed
         .structure
         .iter()
         .rev()
-        .map(|s| (s, String::new()))
+        .map(StructFrame::Enter)
         .collect();
-    while let Some((item, parent)) = stack.pop() {
-        let local = item.name.as_deref().unwrap_or("");
-        let name = if parent.is_empty() {
-            local.to_string()
-        } else if local.is_empty() {
-            parent
-        } else {
-            format!("{parent}.{local}")
-        };
-        if name.len() > MAX_SCOPE_BYTES {
-            nesting_stopped = true;
-            continue;
-        }
-        if !local.is_empty() {
-            if symbols.len() >= limits.symbols {
-                symbols_truncated = true;
-                break;
+    while let Some(frame) = stack.pop() {
+        match frame {
+            StructFrame::Exit => {
+                if let Some(popped) = scope.pop() {
+                    scope_bytes = scope_bytes.saturating_sub(popped.len());
+                }
             }
-            symbols.push(json!({"name":name,"kind":format!("{:?}",item.kind).to_lowercase(),"line":item.span.start_line+1,"end_line":item.span.end_line+1,"byte_start":item.span.start_byte,"byte_end":item.span.end_byte,"signature":item.signature,"basis":"syntax"}));
-        }
-        for child in item.children.iter().rev() {
-            stack.push((child, name.clone()));
+            StructFrame::Enter(item) => {
+                let local = item.name.as_deref().unwrap_or("");
+                let mut pushed = false;
+                if !local.is_empty() {
+                    if local.len() > MAX_IDENT_BYTES
+                        || scope.len() >= 100
+                        || scope_bytes + local.len() > MAX_SCOPE_BYTES
+                    {
+                        nesting_stopped = true;
+                        continue;
+                    }
+                    scope.push(local);
+                    scope_bytes += local.len();
+                    pushed = true;
+                    if symbols.len() >= limits.symbols {
+                        symbols_truncated = true;
+                        break;
+                    }
+                    let name = scope.join(".");
+                    symbols.push(json!({"name":name,"kind":format!("{:?}",item.kind).to_lowercase(),"line":item.span.start_line+1,"end_line":item.span.end_line+1,"byte_start":item.span.start_byte,"byte_end":item.span.end_byte,"signature":item.signature,"basis":"syntax"}));
+                }
+                if pushed {
+                    stack.push(StructFrame::Exit);
+                }
+                for child in item.children.iter().rev() {
+                    stack.push(StructFrame::Enter(child));
+                }
+            }
         }
     }
-    let imports:Vec<_>=processed.imports.iter().map(|i|json!({"module":i.source,"names":i.items,"alias":i.alias,"line":i.span.start_line+1,"level":0,"wildcard":i.is_wildcard})).collect();
+    let mut imports = Vec::new();
+    let mut imports_full = false;
+    for i in &processed.imports {
+        push_within(
+            &mut imports,
+            limits.symbols,
+            &mut imports_full,
+            json!({"module":i.source,"names":i.items,"alias":i.alias,"line":i.span.start_line+1,"level":0,"wildcard":i.is_wildcard}),
+        );
+    }
     let spans: Vec<(u64, u64)> = symbols
         .iter()
         .map(|s| {
@@ -450,7 +555,7 @@ fn expanded(_path: &str, content: &str, language: &str, limits: &Limits) -> Resu
     let tree =
         graphicle::extractors::base::parse(&mut parser, content).ok_or("Source parse failed")?;
     let mut nodes = vec![tree.root_node()];
-    let mut calls = Vec::new();
+    let mut pending_calls = Vec::new();
     let mut visited = 0;
     let mut nodes_stopped = false;
     let mut calls_truncated = false;
@@ -478,20 +583,40 @@ fn expanded(_path: &str, content: &str, language: &str, limits: &Limits) -> Resu
                 && function.byte_range().len() <= 500
             {
                 let callee = value(function, content.as_bytes());
-                if calls.len() >= limits.calls {
+                if pending_calls.len() >= limits.calls {
                     // Nothing else is collected from the walk.
                     calls_truncated = true;
                     break;
                 }
-                let caller = innermost(&spans, node.start_byte() as u64, node.end_byte() as u64)
-                    .and_then(|index| symbols[index]["name"].as_str())
-                    .unwrap_or("");
-                calls.push(json!({"callee":callee,"caller":caller,"line":node.start_position().row+1,"byte_start":node.start_byte(),"byte_end":node.end_byte(),"basis":"syntactic_call"}));
+                pending_calls.push(PendingCall {
+                    callee: callee.to_owned(),
+                    line: node.start_position().row + 1,
+                    byte_start: node.start_byte() as u64,
+                    byte_end: node.end_byte() as u64,
+                });
             }
         }
         let mut cursor = node.walk();
         nodes.extend(node.named_children(&mut cursor));
     }
+    let caller_indices = assign_callers(&spans, &pending_calls);
+    let calls: Vec<Value> = pending_calls
+        .into_iter()
+        .zip(caller_indices)
+        .map(|(call, caller_idx)| {
+            let caller = caller_idx
+                .and_then(|index| symbols[index]["name"].as_str())
+                .unwrap_or("");
+            json!({
+                "callee": call.callee,
+                "caller": caller,
+                "line": call.line,
+                "byte_start": call.byte_start,
+                "byte_end": call.byte_end,
+                "basis": "syntactic_call"
+            })
+        })
+        .collect();
     let mut issues = vec!["Compiler type and overload resolution are not performed".to_string()];
     if processed.metrics.error_count > 0 {
         issues.push("Source contains syntax errors".into());
@@ -503,6 +628,12 @@ fn expanded(_path: &str, content: &str, language: &str, limits: &Limits) -> Resu
         issues.push(format!(
             "Declaration list truncated at {}",
             counted(limits.symbols, "declaration", "declarations")
+        ));
+    }
+    if imports_full {
+        issues.push(format!(
+            "Import list truncated at {}",
+            counted(limits.symbols, "import", "imports")
         ));
     }
     if calls_truncated {
@@ -518,7 +649,11 @@ fn expanded(_path: &str, content: &str, language: &str, limits: &Limits) -> Resu
         ));
     }
     let mut result = json!({"revision":REVISION,"symbols":symbols,"imports":imports,"calls":calls,"links":[],"parser":"tree-sitter-language-pack","language":language,"complete":false,"issues":issues,"metrics":processed.metrics,"capabilities":{"syntax":true,"compiler_resolution":false}});
-    if let Some(kind) = limited_kind(nodes_stopped, calls_truncated, symbols_truncated) {
+    if let Some(kind) = limited_kind(
+        nodes_stopped,
+        calls_truncated,
+        symbols_truncated || imports_full,
+    ) {
         result["limited"] = json!(kind);
     }
     Ok(result)
@@ -607,8 +742,9 @@ pub fn analyze_with(path: &str, content: &str, limits: &Limits) -> Result<Value>
     let mut links = Vec::new();
     let mut issues = Vec::new();
     let mut shadowed = Vec::new();
-    let (mut symbols_full, mut imports_full, mut links_full) = (false, false, false);
-    let (mut nodes_stopped, mut calls_truncated) = (false, false);
+    let (mut symbols_full, mut imports_full, mut links_full, mut shadowed_full) =
+        (false, false, false, false);
+    let (mut nodes_stopped, mut calls_truncated, mut pattern_limited) = (false, false, false);
     let parser_name = if language.is_some() {
         "tree-sitter-rust"
     } else {
@@ -626,13 +762,35 @@ pub fn analyze_with(path: &str, content: &str, limits: &Limits) -> Result<Value>
                 "Source has syntax errors; extracted relationships may be incomplete".to_owned(),
             );
         }
+        enum WalkFrame<'a> {
+            Enter(Node<'a>),
+            ExitScope,
+            ExitModPath,
+        }
         let raw = content.as_bytes();
-        // Names around a node, shared by all nodes of a level.
-        let none = Rc::new(Vec::<String>::new());
-        let mut stack = vec![(tree.root_node(), none.clone(), none)];
+        let mut stack = vec![WalkFrame::Enter(tree.root_node())];
+        let mut scope: Vec<String> = Vec::new();
+        let mut scope_bytes = 0usize;
+        let mut mod_path: Vec<String> = Vec::new();
+        let mut mod_path_bytes = 0usize;
         let mut visited = 0;
         let mut pattern_nodes = limits.nodes / 4;
-        while let Some((node, scope, mod_path)) = stack.pop() {
+        while let Some(frame) = stack.pop() {
+            let node = match frame {
+                WalkFrame::ExitScope => {
+                    if let Some(popped) = scope.pop() {
+                        scope_bytes = scope_bytes.saturating_sub(popped.len());
+                    }
+                    continue;
+                }
+                WalkFrame::ExitModPath => {
+                    if let Some(popped) = mod_path.pop() {
+                        mod_path_bytes = mod_path_bytes.saturating_sub(popped.len());
+                    }
+                    continue;
+                }
+                WalkFrame::Enter(node) => node,
+            };
             visited += 1;
             if visited > limits.nodes {
                 nodes_stopped = true;
@@ -640,12 +798,21 @@ pub fn analyze_with(path: &str, content: &str, limits: &Limits) -> Result<Value>
             }
             let kind = node.kind();
             let line = node.start_position().row + 1;
-            let mut child_scope = scope.clone();
-            let mut child_mod_path = mod_path.clone();
+            let parent_scope_len = scope.len();
+            let parent_mod_len = mod_path.len();
+            let mut did_push_scope = false;
+            let mut did_push_mod = false;
+            let mut scope_overflow = false;
             if ext == "rs" && kind == "mod_item" && node.child_by_field_name("body").is_some() {
                 let name = field(node, "name", raw);
-                if !name.is_empty() {
-                    Rc::make_mut(&mut child_mod_path).push(name.to_owned());
+                if !name.is_empty() && name.len() <= MAX_IDENT_BYTES {
+                    if mod_path_bytes + name.len() <= MAX_SCOPE_BYTES {
+                        mod_path_bytes += name.len();
+                        mod_path.push(name.to_owned());
+                        did_push_mod = true;
+                    } else {
+                        scope_overflow = true;
+                    }
                 }
             }
             let definition = match kind {
@@ -664,15 +831,21 @@ pub fn analyze_with(path: &str, content: &str, limits: &Limits) -> Result<Value>
             };
             if let Some(definition) = definition {
                 let name = field(node, "name", raw);
-                if !name.is_empty() {
-                    Rc::make_mut(&mut child_scope).push(name.to_owned());
-                    push_within(
-                        &mut symbols,
-                        limits.symbols,
-                        &mut symbols_full,
-                        json!({"name":child_scope.join("."),"kind":definition,
-                    "line":line,"end_line":node.end_position().row+1,"byte_start":node.start_byte(),"byte_end":node.end_byte()}),
-                    );
+                if !name.is_empty() && name.len() <= MAX_IDENT_BYTES {
+                    if scope_bytes + name.len() <= MAX_SCOPE_BYTES {
+                        scope_bytes += name.len();
+                        scope.push(name.to_owned());
+                        did_push_scope = true;
+                        push_within(
+                            &mut symbols,
+                            limits.symbols,
+                            &mut symbols_full,
+                            json!({"name":scope.join("."),"kind":definition,
+                        "line":line,"end_line":node.end_position().row+1,"byte_start":node.start_byte(),"byte_end":node.end_byte()}),
+                        );
+                    } else {
+                        scope_overflow = true;
+                    }
                 }
             }
             if kind == "variable_declarator"
@@ -680,24 +853,42 @@ pub fn analyze_with(path: &str, content: &str, limits: &Limits) -> Result<Value>
                 && matches!(v.kind(), "arrow_function" | "function_expression")
             {
                 let name = field(node, "name", raw);
-                if !name.is_empty() {
-                    Rc::make_mut(&mut child_scope).push(name.to_owned());
-                    push_within(
-                        &mut symbols,
-                        limits.symbols,
-                        &mut symbols_full,
-                        json!({"name":child_scope.join("."),
-                            "kind":"function","line":line,"end_line":node.end_position().row+1,"byte_start":node.start_byte(),"byte_end":node.end_byte()}),
-                    );
+                if !name.is_empty() && name.len() <= MAX_IDENT_BYTES {
+                    if scope_bytes + name.len() <= MAX_SCOPE_BYTES {
+                        scope_bytes += name.len();
+                        scope.push(name.to_owned());
+                        did_push_scope = true;
+                        push_within(
+                            &mut symbols,
+                            limits.symbols,
+                            &mut symbols_full,
+                            json!({"name":scope.join("."),
+                                "kind":"function","line":line,"end_line":node.end_position().row+1,"byte_start":node.start_byte(),"byte_end":node.end_byte()}),
+                        );
+                    } else {
+                        scope_overflow = true;
+                    }
                 }
             }
             if let Some(parameters) = node.child_by_field_name("parameters") {
                 let mut names = BTreeSet::new();
-                pattern_names(parameters, raw, &mut names, &mut pattern_nodes);
-                for name in names {
-                    shadowed.push(
-                        json!({"name":name,"scope":child_scope.join("."),"kind":"parameter"}),
-                    );
+                let max_names = limits
+                    .symbols
+                    .saturating_sub(shadowed.len())
+                    .saturating_add(1);
+                if pattern_names(parameters, raw, &mut names, max_names, &mut pattern_nodes) {
+                    pattern_limited = true;
+                }
+                if !names.is_empty() {
+                    let current_scope = scope.join(".");
+                    for name in names {
+                        push_within(
+                            &mut shadowed,
+                            limits.symbols,
+                            &mut shadowed_full,
+                            json!({"name":name,"scope":current_scope,"kind":"parameter"}),
+                        );
+                    }
                 }
             }
             if matches!(
@@ -719,14 +910,28 @@ pub fn analyze_with(path: &str, content: &str, limits: &Limits) -> Result<Value>
                     .is_some_and(|v| matches!(v.kind(), "arrow_function" | "function_expression"));
                 if !callable && let Some(target) = target {
                     let mut names = BTreeSet::new();
-                    assignment_names(target, raw, &mut names, &mut pattern_nodes);
-                    for name in names {
-                        shadowed
-                            .push(json!({"name":name,"scope":scope.join("."),"kind":"assignment"}));
+                    let max_names = limits
+                        .symbols
+                        .saturating_sub(shadowed.len())
+                        .saturating_add(1);
+                    if assignment_names(target, raw, &mut names, max_names, &mut pattern_nodes) {
+                        pattern_limited = true;
+                    }
+                    if !names.is_empty() {
+                        let enclosing_scope = scope[..parent_scope_len].join(".");
+                        for name in names {
+                            push_within(
+                                &mut shadowed,
+                                limits.symbols,
+                                &mut shadowed_full,
+                                json!({"name":name,"scope":enclosing_scope,"kind":"assignment"}),
+                            );
+                        }
                     }
                 }
             }
             if ext == "py" && kind == "import_statement" {
+                let enclosing_scope = scope[..parent_scope_len].join(".");
                 let mut cursor = node.walk();
                 for item in node.named_children(&mut cursor) {
                     let module = if item.kind() == "aliased_import" {
@@ -734,13 +939,13 @@ pub fn analyze_with(path: &str, content: &str, limits: &Limits) -> Result<Value>
                     } else {
                         value(item, raw)
                     };
-                    if !module.is_empty() {
+                    if !module.is_empty() && module.len() <= MAX_PATH_BYTES {
                         push_within(
                             &mut imports,
                             limits.symbols,
                             &mut imports_full,
                             json!({"module":module,"level":0,"names":[],"line":line,
-                        "alias":field(item,"alias",raw),"scope":scope.join(".")}),
+                        "alias":field(item,"alias",raw),"scope":enclosing_scope}),
                         );
                     }
                 }
@@ -766,25 +971,28 @@ pub fn analyze_with(path: &str, content: &str, limits: &Limits) -> Result<Value>
                             "Wildcard import at line {line}; symbol resolution is incomplete"
                         ));
                     }
-                    if !name.is_empty() {
+                    if !name.is_empty()
+                        && name.len() <= MAX_IDENT_BYTES
+                        && names.len() < limits.symbols
+                    {
                         names.push(name.to_owned());
                         let alias = field(item, "alias", raw);
-                        bindings.insert(
-                            if alias.is_empty() { name } else { alias }.to_owned(),
-                            name.to_owned(),
-                        );
+                        let bound = if alias.is_empty() { name } else { alias };
+                        if bound.len() <= MAX_IDENT_BYTES {
+                            bindings.insert(bound.to_owned(), name.to_owned());
+                        }
                     }
                 }
                 push_within(
                     &mut imports,
                     limits.symbols,
                     &mut imports_full,
-                    json!({"module":original.trim_start_matches('.'),"level":level,"names":names,"line":line,"bindings":bindings,"scope":scope.join(".")}),
+                    json!({"module":original.trim_start_matches('.'),"level":level,"names":names,"line":line,"bindings":bindings,"scope":scope[..parent_scope_len].join(".")}),
                 );
             }
             if matches!(kind, "import_statement" | "export_statement") && ext != "py" {
                 let source = field(node, "source", raw);
-                if !source.is_empty() {
+                if !source.is_empty() && source.len() <= MAX_PATH_BYTES {
                     if source.contains('\\') {
                         issues.push(format!("Escaped module specifier at line {line}"));
                     } else {
@@ -792,23 +1000,34 @@ pub fn analyze_with(path: &str, content: &str, limits: &Limits) -> Result<Value>
                         let mut namespace = String::new();
                         let type_only = direct_token(node, "type");
                         let mut parts = vec![node];
+                        let mut part_visits = 0usize;
                         while let Some(part) = parts.pop() {
+                            part_visits += 1;
+                            if part_visits > limits.nodes {
+                                break;
+                            }
                             if matches!(part.kind(), "import_specifier" | "export_specifier") {
                                 if type_only || direct_token(part, "type") {
                                     continue;
                                 }
                                 let name = field(part, "name", raw);
                                 let alias = field(part, "alias", raw);
-                                if !name.is_empty() {
-                                    bindings.insert(
-                                        if alias.is_empty() { name } else { alias }.to_string(),
-                                        name.to_string(),
-                                    );
+                                if !name.is_empty()
+                                    && name.len() <= MAX_IDENT_BYTES
+                                    && bindings.len() < limits.symbols
+                                {
+                                    let bound = if alias.is_empty() { name } else { alias };
+                                    if bound.len() <= MAX_IDENT_BYTES {
+                                        bindings.insert(bound.to_string(), name.to_string());
+                                    }
                                 }
                             } else if part.kind() == "namespace_import"
                                 && let Some(name) = part.named_child(0)
                             {
-                                namespace = value(name, raw).to_string();
+                                let ns = value(name, raw);
+                                if ns.len() <= MAX_IDENT_BYTES {
+                                    namespace = ns.to_string();
+                                }
                             }
                             let mut cursor = part.walk();
                             parts.extend(part.named_children(&mut cursor));
@@ -817,16 +1036,16 @@ pub fn analyze_with(path: &str, content: &str, limits: &Limits) -> Result<Value>
                             &mut imports,
                             limits.symbols,
                             &mut imports_full,
-                            json!({"module":source.trim_matches(['\'','"']),"level":0,"names":[],"line":line,"bindings":bindings,"namespace":namespace,"scope":scope.join("."),"reexport":kind=="export_statement","type_only":type_only}),
+                            json!({"module":source.trim_matches(['\'','"']),"level":0,"names":[],"line":line,"bindings":bindings,"namespace":namespace,"scope":scope[..parent_scope_len].join("."),"reexport":kind=="export_statement","type_only":type_only}),
                         );
                     }
                 }
             }
             if ext == "rs" && matches!(kind, "use_declaration" | "mod_item") {
                 if kind == "mod_item" && node.child_by_field_name("body").is_none() {
-                    let mut imp = json!({"module":field(node,"name",raw),"level":0,"names":[],"line":line,"namespace":field(node,"name",raw),"scope":scope.join(".")});
-                    if !mod_path.is_empty() {
-                        imp["mod_path"] = json!(*mod_path);
+                    let mut imp = json!({"module":field(node,"name",raw),"level":0,"names":[],"line":line,"namespace":field(node,"name",raw),"scope":scope[..parent_scope_len].join(".")});
+                    if parent_mod_len > 0 {
+                        imp["mod_path"] = json!(&mod_path[..parent_mod_len]);
                     }
                     push_within(&mut imports, limits.symbols, &mut imports_full, imp);
                 }
@@ -845,21 +1064,30 @@ pub fn analyze_with(path: &str, content: &str, limits: &Limits) -> Result<Value>
                         .next()
                         .unwrap_or(argument);
                     let module = module.strip_suffix("::*").unwrap_or(module);
-                    let mut bindings = BTreeMap::new();
-                    if !argument.contains(['{', '*'])
-                        && let Some((_, name)) = module.rsplit_once("::")
-                    {
-                        let local = argument
-                            .split_once(" as ")
-                            .map(|(_, name)| name)
-                            .unwrap_or(name);
-                        bindings.insert(local.to_string(), name.to_string());
+                    if module.len() <= MAX_PATH_BYTES {
+                        let mut bindings = BTreeMap::new();
+                        if !argument.contains(['{', '*'])
+                            && let Some((_, name)) = module.rsplit_once("::")
+                        {
+                            let local = argument
+                                .split_once(" as ")
+                                .map(|(_, name)| name)
+                                .unwrap_or(name);
+                            if local.len() <= MAX_IDENT_BYTES && name.len() <= MAX_IDENT_BYTES {
+                                bindings.insert(local.to_string(), name.to_string());
+                            }
+                        }
+                        let mut imp = json!({"module":module,"level":0,"names":[],"line":line,"bindings":bindings,"scope":scope[..parent_scope_len].join(".")});
+                        if parent_mod_len > 0 {
+                            imp["mod_path"] = json!(&mod_path[..parent_mod_len]);
+                        }
+                        push_within(&mut imports, limits.symbols, &mut imports_full, imp);
+                    } else {
+                        issues.push(format!(
+                            "Rust use at line {line} names a path over {} bytes and was left out",
+                            grouped(MAX_PATH_BYTES)
+                        ));
                     }
-                    let mut imp = json!({"module":module,"level":0,"names":[],"line":line,"bindings":bindings,"scope":scope.join(".")});
-                    if !mod_path.is_empty() {
-                        imp["mod_path"] = json!(*mod_path);
-                    }
-                    push_within(&mut imports, limits.symbols, &mut imports_full, imp);
                 }
             }
             if matches!(kind, "call" | "call_expression") {
@@ -871,7 +1099,7 @@ pub fn analyze_with(path: &str, content: &str, limits: &Limits) -> Result<Value>
                     .map_or("", |function| value(function, raw));
                 if !function.is_empty() {
                     if calls.len() < limits.calls {
-                        calls.push(json!({"caller":scope.join("."),"callee":function,"line":line,"byte_start":node.start_byte(),"byte_end":node.end_byte(),"basis":"syntactic_call"}));
+                        calls.push(json!({"caller":scope[..parent_scope_len].join("."),"callee":function,"line":line,"byte_start":node.start_byte(),"byte_end":node.end_byte(),"basis":"syntactic_call"}));
                     } else {
                         calls_truncated = true;
                     }
@@ -902,14 +1130,26 @@ pub fn analyze_with(path: &str, content: &str, limits: &Limits) -> Result<Value>
                 nodes_stopped = true;
                 break;
             }
-            if too_nested(&child_scope) || too_nested(&child_mod_path) {
+            if scope.len() > 100 || mod_path.len() > 100 || scope_overflow {
+                if did_push_scope && let Some(popped) = scope.pop() {
+                    scope_bytes = scope_bytes.saturating_sub(popped.len());
+                }
+                if did_push_mod && let Some(popped) = mod_path.pop() {
+                    mod_path_bytes = mod_path_bytes.saturating_sub(popped.len());
+                }
                 issues.push(NESTING_ISSUE.into());
                 continue;
+            }
+            if did_push_mod {
+                stack.push(WalkFrame::ExitModPath);
+            }
+            if did_push_scope {
+                stack.push(WalkFrame::ExitScope);
             }
             let mut cursor = node.walk();
             let children: Vec<_> = node.named_children(&mut cursor).collect();
             for child in children.into_iter().rev() {
-                stack.push((child, child_scope.clone(), child_mod_path.clone()));
+                stack.push(WalkFrame::Enter(child));
             }
         }
     } else if !matches!(
@@ -958,6 +1198,12 @@ pub fn analyze_with(path: &str, content: &str, limits: &Limits) -> Result<Value>
         (symbols_full, "Declaration", "declaration", "declarations"),
         (imports_full, "Import", "import", "imports"),
         (links_full, "Link", "link", "links"),
+        (
+            shadowed_full,
+            "Shadowed binding",
+            "shadowed binding",
+            "shadowed bindings",
+        ),
     ] {
         if full {
             issues.push(format!(
@@ -965,6 +1211,9 @@ pub fn analyze_with(path: &str, content: &str, limits: &Limits) -> Result<Value>
                 counted(limits.symbols, one, many)
             ));
         }
+    }
+    if pattern_limited {
+        issues.push("Pattern nesting limit reached".into());
     }
     if calls_truncated {
         issues.push(format!(
@@ -985,7 +1234,7 @@ pub fn analyze_with(path: &str, content: &str, limits: &Limits) -> Result<Value>
     if let Some(kind) = limited_kind(
         nodes_stopped,
         calls_truncated,
-        symbols_full || imports_full || links_full,
+        symbols_full || imports_full || links_full || shadowed_full,
     ) {
         result["limited"] = json!(kind);
     }

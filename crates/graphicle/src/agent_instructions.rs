@@ -72,13 +72,77 @@ pub fn section_0_1_0() -> String {
     .join("\n")
 }
 
-/// The lines `start..end` of the marked section in `lines`.
+/// CommonMark opening fenced code line (`0..=3` leading spaces, at least 3
+/// `` ` `` or `~`, and backtick info strings contain no `` ` ``).
+pub(crate) fn parse_fence_open(line: &str) -> Option<(char, usize)> {
+    let line = line.trim_end_matches('\r');
+    let indent = line.len() - line.trim_start_matches(' ').len();
+    if indent > 3 {
+        return None;
+    }
+    let rest = &line[indent..];
+    let mark = rest.chars().next().filter(|&c| c == '`' || c == '~')?;
+    let run = rest.bytes().take_while(|&b| b as char == mark).count();
+    if run < 3 {
+        return None;
+    }
+    if mark == '`' && rest[run..].contains('`') {
+        return None;
+    }
+    Some((mark, run))
+}
+
+/// Whether `line` closes a fenced code block opened with `(open_mark, open_run)`.
+pub(crate) fn is_fence_close(line: &str, open_mark: char, open_run: usize) -> bool {
+    let line = line.trim_end_matches('\r');
+    let indent = line.len() - line.trim_start_matches(' ').len();
+    if indent > 3 {
+        return false;
+    }
+    let rest = &line[indent..];
+    let run = rest.bytes().take_while(|&b| b as char == open_mark).count();
+    run >= open_run && rest[run..].trim().is_empty()
+}
+
+/// The lines `start..end` of the marked section in `lines`, ignoring markers
+/// inside CommonMark fenced code blocks. A fence that is never closed hides
+/// nothing: the section below it is still the section.
 fn find(lines: &[&str]) -> Option<(usize, usize)> {
-    let start = lines
-        .iter()
-        .position(|line| line.trim_start().starts_with("<!-- graphicle:start"))?;
-    let end = (start + 1..lines.len()).find(|i| lines[*i].trim() == END)?;
-    Some((start, end + 1))
+    match scan(lines, lines.len()) {
+        Ok(found) => Some(found),
+        Err(unclosed) => scan(lines, unclosed?).ok(),
+    }
+}
+
+/// [`find`] with the fences opened before line `limit`; when the section is
+/// not found, the line of a fence left open at the end.
+fn scan(lines: &[&str], limit: usize) -> std::result::Result<(usize, usize), Option<usize>> {
+    let mut fence: Option<(usize, char, usize)> = None;
+    let mut start: Option<usize> = None;
+    for (i, line) in lines.iter().enumerate() {
+        if let Some((_, mark, run)) = fence {
+            if is_fence_close(line, mark, run) {
+                fence = None;
+            }
+            continue;
+        }
+        if i < limit
+            && let Some((mark, run)) = parse_fence_open(line)
+        {
+            fence = Some((i, mark, run));
+            continue;
+        }
+        if start.is_none() {
+            if line.trim_start().starts_with("<!-- graphicle:start") {
+                start = Some(i);
+            }
+        } else if let Some(start) = start
+            && line.trim() == END
+        {
+            return Ok((start, i + 1));
+        }
+    }
+    Err(fence.map(|(opened, ..)| opened))
 }
 
 /// Whether `text` holds the marked section.
@@ -241,6 +305,22 @@ mod tests {
         assert!(text.starts_with(&format!("# A\n\n{}", section())), "{text}");
         assert!(text.ends_with(&format!("{END}\n\n## B\n")), "{text}");
         assert!(remove("# Nothing here\n", None).is_none());
+    }
+
+    /// A fence the user never closed does not hide the section below it: it
+    /// is not added again, and it can be removed.
+    #[test]
+    fn a_section_below_an_unclosed_fence_is_found() {
+        for fence in ["```sh", "~~~"] {
+            let text = format!("# Rules\n\n{fence}\nmake test\n");
+            let once = upsert(&text, false).text.unwrap();
+            assert_eq!(upsert(&once, false).state, "already set", "{once}");
+            assert!(present(&once));
+            assert_eq!(remove(&once, None).as_deref(), Some(text.as_str()));
+        }
+        // An example in a closed fence is still not the section.
+        let example = format!("```md\n{}\n```\n\n```sh\nmake\n", section());
+        assert!(!present(&example));
     }
 
     #[test]

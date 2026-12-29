@@ -192,6 +192,220 @@ fn project_args(args: &Value, repository: &str) -> Value {
     args
 }
 
+#[cfg(test)]
+thread_local! {
+    /// What a test does between the two reads of an answer that a local
+    /// model takes part in.
+    pub(crate) static BETWEEN_READS: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn between_reads() {
+    if let Some(run) = BETWEEN_READS.with(|slot| slot.borrow_mut().take()) {
+        run();
+    }
+}
+
+/// `context` with `scope: "workspace"` over a [`Store`], releasing any DB
+/// read transaction before running local ONNX embedding or reranking (`[LOCK]-19`).
+pub(crate) fn context_store(
+    store: &Store,
+    workspace: &str,
+    token: &str,
+    args: &Value,
+    embedding: Option<&crate::model::Profile>,
+    reranker: Option<&crate::model::Profile>,
+) -> Result<Value> {
+    let question = crate::string(args, "question", 16000)?;
+    let cap = integer(args, "max_projects", FANOUT, MAX_FANOUT)?.max(1);
+    let max_tokens = integer(args, "max_tokens", 3000, 16000)?.max(256);
+    let max_chars = integer(args, "max_chars", 12000, 64000)?.max(2000);
+    let anchor = match args.get("repository_id") {
+        None | Some(Value::Null) => None,
+        Some(_) => Some(crate::string(args, "repository_id", 100)?),
+    };
+
+    enum Stage1 {
+        Ready(Box<Read>),
+        Prepared {
+            position: usize,
+            repository: Value,
+            pargs: Value,
+            prepared: Box<query::PreparedProjectDb>,
+        },
+    }
+    struct Stage2Pending {
+        position: usize,
+        repository: Value,
+        pargs: Value,
+        snap: query::Snapshot,
+        folder: Option<std::path::PathBuf>,
+        identifier_report: Value,
+        filter: Option<Value>,
+        freshness: Value,
+        dense_report: Value,
+        dense_calls: u64,
+        ctx: query::PreparedContext,
+    }
+    enum Stage2 {
+        Ready(Box<Read>),
+        Pending(Box<Stage2Pending>),
+    }
+
+    let (left_out, stage1, mut failed) =
+        store.authorized_read(workspace, token, "read", |db, p| {
+            let (repositories, left_out) = projects(db, p, anchor, cap)?;
+            let mut items = Vec::with_capacity(repositories.len());
+            let mut failed: Vec<(usize, Value, Error)> = Vec::new();
+            for (position, repository) in repositories.into_iter().enumerate() {
+                let id = s(&repository, "id").to_string();
+                let pargs = project_args(args, &id);
+                if pargs["graph_only"] == true {
+                    match crate::indexed_query::graph_only_packet(db, p, &repository, &pargs) {
+                        Ok((snapshot, packet)) => items.push(Stage1::Ready(Box::new(Read {
+                            position,
+                            repository,
+                            snapshot,
+                            packet,
+                        }))),
+                        Err(error) if anchor.is_none() || position > 0 => {
+                            failed.push((position, repository, error));
+                        }
+                        Err(error) => return Err(error),
+                    }
+                } else {
+                    match query::prepare_project_db(db, p, &repository, &pargs, embedding) {
+                        Ok(prepared) => items.push(Stage1::Prepared {
+                            position,
+                            repository,
+                            pargs,
+                            prepared: Box::new(prepared),
+                        }),
+                        Err(error) if anchor.is_none() || position > 0 => {
+                            failed.push((position, repository, error));
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+            }
+            Ok((left_out, items, failed))
+        })?;
+
+    let mut stage2 = Vec::with_capacity(stage1.len());
+    for item in stage1 {
+        match item {
+            Stage1::Ready(read) => stage2.push(Stage2::Ready(read)),
+            Stage1::Prepared {
+                position,
+                repository,
+                pargs,
+                mut prepared,
+            } => {
+                let outcome = match query::run_project_dense(&mut prepared, embedding, &pargs) {
+                    Ok((dense_report, dense_calls)) => query::prepare_context_core(
+                        &prepared.snap,
+                        &pargs,
+                        prepared.rankings,
+                        Some(&prepared.arm),
+                        reranker,
+                        prepared.shared,
+                        None,
+                    )
+                    .map(|ctx| (dense_report, dense_calls, ctx)),
+                    Err(error) => Err(error),
+                };
+                match outcome {
+                    Ok((dense_report, dense_calls, ctx)) => {
+                        stage2.push(Stage2::Pending(Box::new(Stage2Pending {
+                            position,
+                            repository,
+                            pargs,
+                            snap: prepared.snap,
+                            folder: prepared.folder,
+                            identifier_report: prepared.identifier_report,
+                            filter: prepared.filter,
+                            freshness: prepared.freshness,
+                            dense_report,
+                            dense_calls,
+                            ctx,
+                        })))
+                    }
+                    Err(error) if anchor.is_none() || position > 0 => {
+                        failed.push((position, repository, error));
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    between_reads();
+    store.authorized_read(workspace, token, "read", |db, p| {
+        let mut reads = Vec::with_capacity(stage2.len());
+        // Access may have been revoked while the models ran: such a project
+        // is left out without its name, as if it had never been readable.
+        failed.retain(|(_, repository, _)| repo(db, p, s(repository, "id")).is_ok());
+        for item in stage2 {
+            let (position, id) = match &item {
+                Stage2::Ready(read) => (read.position, s(&read.repository, "id")),
+                Stage2::Pending(pending) => (pending.position, s(&pending.repository, "id")),
+            };
+            match repo(db, p, id) {
+                Ok(_) => {}
+                Err(_) if anchor.is_none() || position > 0 => continue,
+                Err(error) => return Err(error),
+            }
+            match item {
+                Stage2::Ready(read) => reads.push(*read),
+                Stage2::Pending(pending) => {
+                    let Stage2Pending {
+                        position,
+                        repository,
+                        pargs,
+                        snap,
+                        folder,
+                        identifier_report,
+                        filter,
+                        freshness,
+                        dense_report,
+                        dense_calls,
+                        ctx,
+                    } = *pending;
+                    let lookup =
+                        crate::doc_links::Lookup::new(db, s(&repository, "id")).with_folder(folder);
+                    match query::finish_context_core(&snap, &pargs, ctx, Some(&lookup), None) {
+                        Ok(mut packet) => {
+                            query::apply_project_packet_metadata(
+                                &mut packet,
+                                dense_report,
+                                identifier_report,
+                                filter,
+                                dense_calls,
+                                freshness,
+                            );
+                            reads.push(Read {
+                                position,
+                                repository,
+                                snapshot: snap,
+                                packet,
+                            });
+                        }
+                        Err(error) if anchor.is_none() || position > 0 => {
+                            failed.push((position, repository, error));
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+            }
+        }
+        assemble_context_packet(
+            db, p, args, question, anchor, cap, max_tokens, max_chars, left_out, reads, failed,
+        )
+    })
+}
+
 /// `context` with `scope: "workspace"` for `p` (see the module comment).
 /// `repository_id`, when given, names the project read first.
 pub fn context(
@@ -237,6 +451,25 @@ pub fn context(
             Err(error) => return Err(error),
         }
     }
+    assemble_context_packet(
+        db, p, args, question, anchor, cap, max_tokens, max_chars, left_out, reads, failed,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assemble_context_packet(
+    db: &Connection,
+    p: &Principal,
+    args: &Value,
+    question: &str,
+    anchor: Option<&str>,
+    cap: usize,
+    max_tokens: usize,
+    max_chars: usize,
+    left_out: usize,
+    mut reads: Vec<Read>,
+    mut failed: Vec<(usize, Value, Error)>,
+) -> Result<Value> {
     // No project could be read: the request is at fault, or the store.
     if reads.is_empty() && !failed.is_empty() {
         return Err(failed.swap_remove(0).2);
@@ -1352,6 +1585,88 @@ mod tests {
         );
         for bad in [json!("all"), json!(true), json!(["workspace"])] {
             assert!(Scope::parse(&json!({ "scope": bad })).is_err(), "{bad}");
+        }
+    }
+
+    /// Access to a project that is revoked while a local model runs, between
+    /// the two reads of an answer, holds for that answer: its text and its
+    /// name are not in it, and a read of that project alone is refused.
+    #[test]
+    fn access_revoked_while_a_model_runs_holds_for_the_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("store")).unwrap();
+        let ws = store.create_workspace("Revoked").unwrap();
+        let (workspace, owner) = (s(&ws, "id").to_string(), s(&ws, "capability").to_string());
+        let mut ids = Vec::new();
+        for (name, marker) in [("kept", "zebracorn"), ("closed", "quokkaberry")] {
+            let folder = dir.path().join(format!("{name}-project"));
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(
+                folder.join("notes.md"),
+                format!("# Rotation\n\nThe {marker} rotation changes every Monday.\n"),
+            )
+            .unwrap();
+            let mut session = crate::local::Session {
+                workspace: workspace.clone(),
+                capability: owner.clone(),
+                project: None,
+            };
+            let synced = crate::local::sync(&store, &mut session, &folder, None).unwrap();
+            ids.push(s(&synced, "repository_id").to_string());
+        }
+        let closed = ids[1].clone();
+        let reader = store
+            .grant(
+                &workspace,
+                &owner,
+                &json!({"role":"reader","label":"reader"}),
+            )
+            .unwrap();
+        let access = |state: &str| {
+            let (store, workspace, owner) = (store.clone(), workspace.clone(), owner.clone());
+            let args = json!({"repository_id":closed,"credential_id":reader["id"],"state":state});
+            move || {
+                store.graph_access(&workspace, &owner, &args).unwrap();
+            }
+        };
+        // No text has a vector of this model, so it is never loaded.
+        let profile: crate::model::Profile =
+            serde_json::from_value(json!({"protocol":"local_onnx","base_url":"","model":"none"}))
+                .unwrap();
+        let ask = |mut args: Value, revoke: bool| {
+            access("granted")();
+            if revoke {
+                BETWEEN_READS.with(|slot| *slot.borrow_mut() = Some(Box::new(access("revoked"))));
+            }
+            args["question"] = json!("which rotation changes every Monday");
+            let answer = store.project_context_local(
+                &workspace,
+                s(&reader, "capability"),
+                &args,
+                Some(&profile),
+                None,
+            );
+            assert!(
+                BETWEEN_READS.with(|slot| slot.borrow().is_none()),
+                "the answer took two reads"
+            );
+            answer
+        };
+        let whole = json!({"scope":"workspace"});
+        let anchored = json!({"scope":"workspace","repository_id":closed});
+        let single = json!({"repository_id":closed});
+        for args in [&whole, &anchored, &single] {
+            let answer = ask(args.clone(), false).unwrap().to_string();
+            assert!(answer.contains("quokkaberry"), "{args}: {answer}");
+        }
+        let answer = ask(whole, true).unwrap().to_string();
+        assert!(answer.contains("zebracorn"), "{answer}");
+        for hidden in ["quokkaberry", "closed-project", closed.as_str()] {
+            assert!(!answer.contains(hidden), "{hidden}: {answer}");
+        }
+        for args in [anchored, single] {
+            let refused = ask(args.clone(), true).expect_err("the project is closed");
+            assert_eq!(refused.status, axum::http::StatusCode::FORBIDDEN, "{args}");
         }
     }
 

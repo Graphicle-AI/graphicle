@@ -318,15 +318,46 @@ pub fn namespace_folder_name(namespace: &str) -> String {
     format!("{prefix}~{}", &hash[..12])
 }
 
-/// The engine's output folder of a project in `folder`: `GRAPHICLE_OUT` when
-/// it is set, else `.graphicle`.
+/// The engine's output folder of a project in `folder`: `GRAPHICLE_OUT` as
+/// the engine reads it (a relative path is taken from `folder`; an absolute
+/// one and one beside the project are the user's choice), else `.graphicle`.
 fn engine_folder(folder: &Path) -> PathBuf {
-    folder.join(
-        std::env::var("GRAPHICLE_OUT")
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .unwrap_or_else(|| ".graphicle".into()),
-    )
+    let raw_out = std::env::var("GRAPHICLE_OUT").ok();
+    let (engine, _) = graphicle::security::out_dir_from(raw_out.as_deref());
+    folder.join(engine)
+}
+
+/// Ensure the wiki directory `dir` (and its `.graphicle/wiki/...` ancestors when
+/// using the default project location) does not traverse symlinks outside the
+/// project root (or the output folder that `GRAPHICLE_OUT` puts elsewhere) or
+/// through symlinked leaf components.
+pub(crate) fn confine_wiki_dir(target: &Target, dir: &Path, default_place: bool) -> Result<()> {
+    if !default_place {
+        return Ok(());
+    }
+    if let Some(folder) = target.folder.as_deref()
+        && folder.exists()
+    {
+        refuse_linked_place(folder, dir)?;
+        let engine = engine_folder(folder);
+        let inside = engine.strip_prefix(folder).is_ok_and(|rest| {
+            !rest
+                .components()
+                .any(|part| matches!(part, std::path::Component::ParentDir))
+        });
+        if inside {
+            crate::agent_files::ensure_within_root(folder, dir, false)?;
+        } else if engine.exists() {
+            crate::agent_files::ensure_within_root(&engine, dir, false)?;
+        }
+    }
+    if std::fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(Error::bad(format!(
+            "{} is a symbolic link, and Graphicle neither reads nor writes the wiki through it: remove the link, name the folder with --out, or set GRAPHICLE_OUT",
+            dir.display()
+        )));
+    }
+    Ok(())
 }
 
 /// Refuse the wiki's own place `dir` for a project in `folder` when a folder
@@ -420,7 +451,7 @@ pub(crate) fn read_file(path: &Path) -> std::io::Result<String> {
             format!("{} is a symbolic link: remove it", path.display()),
         ));
     }
-    std::fs::read_to_string(path)
+    crate::agent_files::read_no_follow_string_bounded(path, 16 * 1024 * 1024)
 }
 
 /// One code symbol of an area.
@@ -830,6 +861,7 @@ pub fn inputs(
     let heads = crate::store::heads(db, repository)?;
     let row = crate::store::repo(db, p, repository)?;
     let memories = crate::memory::list(db, &row, p, false)?;
+    let passage_naming = crate::doc_links::PassageNaming::open(db, repository, &heads)?;
     let mut out = Vec::with_capacity(areas.len());
     for area in areas {
         let files: Vec<(String, String)> = area
@@ -837,13 +869,7 @@ pub fn inputs(
             .iter()
             .map(|path| (path.clone(), heads.get(path).cloned().unwrap_or_default()))
             .collect();
-        let passages = crate::doc_links::passages_naming(
-            db,
-            repository,
-            &area.stable_ids,
-            PASSAGES,
-            PASSAGE_CHARS,
-        )?;
+        let passages = passage_naming.naming(&area.stable_ids, PASSAGES, PASSAGE_CHARS);
         let memories = memories_of(&memories, area);
         let digest = crate::digest(&json!({"rules":RULES,"files":files,
             "passages":passages.iter().map(|p| json!([p["path"],p["line"],p["text"]])).collect::<Vec<_>>(),
@@ -915,11 +941,17 @@ impl Manifest {
 
     /// Write the manifest in `dir`, whole or not at all.
     pub fn save(&self, dir: &Path, project: &str) -> Result<()> {
-        self.save_mode(dir, project, false)
+        self.save_mode(dir, project, false, false)
     }
 
     /// [`Self::save`], with owner-only file permissions on Unix when `private`.
-    fn save_mode(&self, dir: &Path, project: &str, private: bool) -> Result<()> {
+    fn save_mode(
+        &self,
+        dir: &Path,
+        project: &str,
+        private: bool,
+        allow_linked_parent: bool,
+    ) -> Result<()> {
         let articles: Map<String, Value> = self
             .articles
             .iter()
@@ -935,6 +967,7 @@ impl Manifest {
             &dir.join(MANIFEST),
             &format!("{}\n", serde_json::to_string_pretty(&value)?),
             private,
+            allow_linked_parent,
         )?;
         Ok(())
     }
@@ -956,43 +989,59 @@ pub(crate) fn restrict_dir(dir: &Path) -> std::io::Result<()> {
 /// Write `text` to `path` through a new temporary file beside it, renamed
 /// into place: a symbolic link at `path` is replaced, never followed.
 pub fn write_atomic(path: &Path, text: &str) -> Result<()> {
-    write_atomic_mode(path, text, false)
+    write_atomic_mode(path, text, false, false)
 }
 
 /// [`write_atomic`] with owner-only file permissions (`0600`) on Unix, for a
 /// private namespace's wiki files and proposals.
 pub(crate) fn write_atomic_private(path: &Path, text: &str) -> Result<()> {
-    write_atomic_mode(path, text, true)
+    write_atomic_mode(path, text, true, false)
 }
 
-fn write_atomic_mode(path: &Path, text: &str, private: bool) -> Result<()> {
+fn write_atomic_mode(
+    path: &Path,
+    text: &str,
+    private: bool,
+    allow_linked_parent: bool,
+) -> Result<()> {
     use std::io::Write;
     #[cfg(not(unix))]
     let _ = private;
+    if let Some(parent) = path.parent() {
+        if !allow_linked_parent && parent.is_symlink() {
+            return Err(Error::bad(format!(
+                "Refusing to write inside symlinked directory {}",
+                parent.display()
+            )));
+        }
+        if !parent.exists() {
+            let mut builder = std::fs::DirBuilder::new();
+            builder.recursive(true);
+            #[cfg(unix)]
+            if private {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            builder.create(parent)?;
+            if private {
+                restrict_dir(parent)?;
+            }
+        }
+    }
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "file".into());
-    let temporary = path.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
-    let create = || {
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        if private {
-            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        }
-        options.open(&temporary)
-    };
-    // A file left by an earlier run with the same process id, or a link
-    // put there, is removed (the link itself, not what it names) rather
-    // than written through.
-    let mut file = match create() {
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            std::fs::remove_file(&temporary)?;
-            create()?
-        }
-        other => other?,
-    };
+    let temporary = path.with_file_name(format!(".{name}.{}.tmp", crate::id()));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        let mode = if private { 0o600 } else { 0o644 };
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, mode);
+        std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NOFOLLOW);
+    }
+    let mut file = options.open(&temporary)?;
     #[cfg(unix)]
     if private {
         use std::os::unix::fs::PermissionsExt;
@@ -1010,8 +1059,16 @@ fn write_atomic_mode(path: &Path, text: &str, private: bool) -> Result<()> {
 }
 
 /// Write `text` to `path` unless it already holds it; whether it wrote.
-fn write_if_changed_mode(path: &Path, text: &str, private: bool) -> Result<bool> {
-    if read_file(path).ok().as_deref() == Some(text) {
+/// A symbolic link at `path` is always replaced rather than followed.
+fn write_if_changed_mode(
+    path: &Path,
+    text: &str,
+    private: bool,
+    allow_linked_parent: bool,
+) -> Result<bool> {
+    if !std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+        && read_file(path).ok().as_deref() == Some(text)
+    {
         #[cfg(unix)]
         if private {
             use std::os::unix::fs::PermissionsExt;
@@ -1019,7 +1076,7 @@ fn write_if_changed_mode(path: &Path, text: &str, private: bool) -> Result<bool>
         }
         return Ok(false);
     }
-    write_atomic_mode(path, text, private)?;
+    write_atomic_mode(path, text, private, allow_linked_parent)?;
     Ok(true)
 }
 
@@ -1040,7 +1097,7 @@ pub fn ours(path: &Path) -> bool {
     if path.is_symlink() {
         return false;
     }
-    match std::fs::read(path) {
+    match crate::agent_files::read_no_follow_bounded(path, 4 * 1024 * 1024) {
         Ok(bytes) => std::str::from_utf8(&bytes).is_ok_and(is_article),
         Err(error) => error.kind() == std::io::ErrorKind::NotFound,
     }
@@ -1089,31 +1146,105 @@ fn lock_mode(dir: &Path, private: bool) -> Result<Option<std::fs::File>> {
 /// `)`, `<` and `>` are escaped outside code spans, so a reply cannot add
 /// Markdown links, images or HTML.
 pub fn escape_markdown(text: &str) -> String {
-    let parts: Vec<&str> = text.split('`').collect();
-    // An odd count of backticks leaves the last one unpaired: its text is
-    // prose.
-    let paired = if parts.len().is_multiple_of(2) {
-        parts.len() - 1
-    } else {
-        parts.len()
-    };
     let mut out = String::with_capacity(text.len());
-    for (i, part) in parts.iter().enumerate() {
-        if i > 0 {
-            out.push('`');
-        }
-        if i % 2 == 1 && i < paired {
-            out.push_str(part);
+    let mut i = 0;
+    while let Some(c) = text[i..].chars().next() {
+        if c == '`' {
+            let run = text[i..].bytes().take_while(|&b| b == b'`').count();
+            let block = {
+                let mut at = i;
+                let mut end_para = text.len();
+                while let Some(n) = text[at..].find('\n').map(|n| at + n) {
+                    let next = &text[n + 1..];
+                    if next[..next.find('\n').unwrap_or(next.len())]
+                        .trim()
+                        .is_empty()
+                    {
+                        end_para = n;
+                        break;
+                    }
+                    at = n + 1;
+                }
+                end_para
+            };
+            let mut end = None;
+            let mut from = i + run;
+            while from < block
+                && let Some(at) = text[from..block].find('`').map(|rel| from + rel)
+            {
+                let len = text[at..].bytes().take_while(|&b| b == b'`').count();
+                if len == run {
+                    end = Some(at + len);
+                    break;
+                }
+                from = at + len;
+            }
+            if let Some(close) = end {
+                out.push_str(&text[i..close]);
+                i = close;
+            } else {
+                // Unpaired backtick run is literal backticks, never a span.
+                out.push_str(&text[i..i + run]);
+                i += run;
+            }
             continue;
         }
-        for c in part.chars() {
-            if matches!(c, '\\' | '[' | ']' | '(' | ')' | '<' | '>') {
-                out.push('\\');
-            }
-            out.push(c);
+        if matches!(c, '\\' | '[' | ']' | '(' | ')' | '<' | '>') {
+            out.push('\\');
         }
+        out.push(c);
+        i += c.len_utf8();
     }
     out
+}
+
+fn single_line(text: &str) -> String {
+    text.chars()
+        .map(|c| match c {
+            '\n' | '\r' | '\t' => ' ',
+            c if c.is_control() => ' ',
+            c => c,
+        })
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+fn yaml_scalar(text: &str) -> String {
+    let clean = single_line(text);
+    let simple = !clean.is_empty()
+        && clean != "---"
+        && !clean.starts_with([
+            '-', '?', ':', '&', '*', '!', '|', '>', '\'', '"', '%', '@', '`', '#', '{', '[',
+        ])
+        && clean.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-' | b'/' | b':' | b'+')
+        });
+    if simple && !clean.contains(": ") && !clean.contains(" #") {
+        clean
+    } else {
+        serde_json::to_string(&clean).unwrap_or_else(|_| "\"\"".to_string())
+    }
+}
+
+fn inline_code_span(text: &str) -> String {
+    let clean = single_line(text);
+    let mut max_run = 0usize;
+    let mut cur = 0usize;
+    for b in clean.bytes() {
+        if b == b'`' {
+            cur += 1;
+            max_run = max_run.max(cur);
+        } else {
+            cur = 0;
+        }
+    }
+    let fence = "`".repeat(max_run + 1);
+    if clean.starts_with('`') || clean.ends_with('`') {
+        format!("{fence} {clean} {fence}")
+    } else {
+        format!("{fence}{clean}{fence}")
+    }
 }
 
 /// The prompt's area part, after the pack.
@@ -1313,21 +1444,24 @@ pub fn render(slug: &str, record: &Value, links: &[(String, usize)]) -> String {
     let reply = &record["reply"];
     let model = s(record, "model");
     let commit = s(record, "commit");
-    let short: String = commit.chars().take(12).collect();
+    let short: String = single_line(commit).chars().take(12).collect();
     let mut text = format!(
-        "---\n{MARK}: {RULES}\narea: {slug}\nmodel: {model}\nprofile: {}\nwritten_at: {}\ncommit: {}\nsources_sha256: {}\n---\n\n",
-        s(record, "profile"),
-        s(record, "written_at"),
-        if commit.is_empty() { "unknown" } else { commit },
-        s(record, "digest")
+        "---\n{MARK}: {RULES}\narea: {}\nmodel: {}\nprofile: {}\nwritten_at: {}\ncommit: {}\nsources_sha256: {}\n---\n\n",
+        yaml_scalar(slug),
+        yaml_scalar(model),
+        yaml_scalar(s(record, "profile")),
+        yaml_scalar(s(record, "written_at")),
+        yaml_scalar(if commit.is_empty() { "unknown" } else { commit }),
+        yaml_scalar(s(record, "digest"))
     );
     let title = match s(reply, "title") {
-        "" => slug.to_string(),
-        title => escape_markdown(title),
+        "" => single_line(slug),
+        title => single_line(&escape_markdown(title)),
     };
     text.push_str(&format!("# {title}\n\n"));
     text.push_str(&format!(
-        "> Written by a model ({model}) from the code, docs and reviewed memories it cites{}. Check a claim against its citations before you rely on it; `graphicle wiki check` lists articles whose sources changed.\n\n",
+        "> Written by a model ({}) from the code, docs and reviewed memories it cites{}. Check a claim against its citations before you rely on it; `graphicle wiki check` lists articles whose sources changed.\n\n",
+        escape_markdown(&single_line(model)),
         if short.is_empty() {
             String::new()
         } else {
@@ -1348,7 +1482,7 @@ pub fn render(slug: &str, record: &Value, links: &[(String, usize)]) -> String {
                 .as_array()
                 .into_iter()
                 .flatten()
-                .filter_map(|c| c.as_str().map(|c| format!("`{c}`")))
+                .filter_map(|c| c.as_str().map(inline_code_span))
                 .collect();
             text.push_str(&format!(
                 "{} ({})\n\n",
@@ -1366,7 +1500,7 @@ pub fn render(slug: &str, record: &Value, links: &[(String, usize)]) -> String {
         for question in questions {
             text.push_str(&format!(
                 "- {}\n",
-                escape_markdown(question.as_str().unwrap_or(""))
+                single_line(&escape_markdown(question.as_str().unwrap_or("")))
             ));
         }
         text.push('\n');
@@ -1375,7 +1509,11 @@ pub fn render(slug: &str, record: &Value, links: &[(String, usize)]) -> String {
     if !links.is_empty() {
         text.push_str("Connected areas:\n\n");
         for (other, edges) in links {
-            text.push_str(&format!("- [{other}]({other}.md): {edges} graph edges\n"));
+            text.push_str(&format!(
+                "- [{}]({}.md): {edges} graph edges\n",
+                escape_markdown(&single_line(other)),
+                single_line(other)
+            ));
         }
         text.push('\n');
     }
@@ -1383,7 +1521,7 @@ pub fn render(slug: &str, record: &Value, links: &[(String, usize)]) -> String {
         .as_array()
         .into_iter()
         .flatten()
-        .filter_map(|f| f.as_str().map(|f| format!("`{f}`")))
+        .filter_map(|f| f.as_str().map(inline_code_span))
         .collect();
     let more = files.len().saturating_sub(SOURCE_FILES);
     text.push_str(&format!(
@@ -1404,7 +1542,7 @@ pub fn render(slug: &str, record: &Value, links: &[(String, usize)]) -> String {
         .as_array()
         .into_iter()
         .flatten()
-        .filter_map(|d| d.as_str().map(|d| format!("`{d}`")))
+        .filter_map(|d| d.as_str().map(inline_code_span))
         .collect();
     if !docs.is_empty() {
         text.push_str(&format!("\nDocs that name its code: {}\n", docs.join(", ")));
@@ -1413,7 +1551,13 @@ pub fn render(slug: &str, record: &Value, links: &[(String, usize)]) -> String {
         .as_array()
         .into_iter()
         .flatten()
-        .map(|m| format!("{} ({})", s(m, "title"), s(m, "id")))
+        .map(|m| {
+            format!(
+                "{} ({})",
+                escape_markdown(&single_line(s(m, "title"))),
+                escape_markdown(&single_line(s(m, "id")))
+            )
+        })
         .collect();
     if !memories.is_empty() {
         text.push_str(&format!("\nReviewed memories: {}\n", memories.join("; ")));
@@ -1425,14 +1569,14 @@ pub fn render(slug: &str, record: &Value, links: &[(String, usize)]) -> String {
 pub fn index(project: &str, entries: &[(String, Value)], thin: usize, left_out: usize) -> String {
     let mut text = format!(
         "---\n{MARK}: {RULES}\nkind: index\n---\n\n# {}: project wiki\n\nWritten by a model from the project's code, docs and reviewed memories; every paragraph of an article cites file and line. `graphicle wiki update` keeps it current and `graphicle wiki check` lists what went stale.\n\n",
-        escape_markdown(project)
+        single_line(&escape_markdown(project))
     );
     for (slug, record) in entries {
         let title = match s(&record["reply"], "title") {
-            "" => slug.clone(),
-            title => escape_markdown(title),
+            "" => single_line(slug),
+            title => single_line(&escape_markdown(title)),
         };
-        let summary = escape_markdown(s(&record["reply"], "summary"));
+        let summary = single_line(&escape_markdown(s(&record["reply"], "summary")));
         text.push_str(&format!("- [{title}]({slug}.md): {summary}\n"));
     }
     if thin > 0 || left_out > 0 {
@@ -1598,6 +1742,7 @@ struct Planned {
 async fn write(store: &Store, config: &model::Config, args: WriteArgs, update: bool) -> Result<()> {
     let target = target(store, config, args.project.clone())?;
     let (dir, default_place) = wiki_folder(&target, args.out.as_deref())?;
+    confine_wiki_dir(&target, &dir, default_place)?;
     if update && !dir.join(MANIFEST).exists() {
         return Err(Error::bad(format!(
             "No wiki in {}: graphicle wiki build writes one",
@@ -1613,7 +1758,16 @@ async fn write(store: &Store, config: &model::Config, args: WriteArgs, update: b
         // A manifest this program would refuse stops the run before it
         // creates the folder or the lock.
         Manifest::load(&dir)?;
-        std::fs::create_dir_all(&dir)?;
+        if !dir.exists() {
+            let mut builder = std::fs::DirBuilder::new();
+            builder.recursive(true);
+            #[cfg(unix)]
+            if private {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            builder.create(&dir)?;
+        }
         if private {
             restrict_dir(&dir)?;
             if default_place && let Some(parent) = dir.parent() {
@@ -1737,7 +1891,7 @@ async fn write(store: &Store, config: &model::Config, args: WriteArgs, update: b
         }
         manifest.articles.remove(slug);
     }
-    manifest.save_mode(&dir, &target.name, private)?;
+    manifest.save_mode(&dir, &target.name, private, !default_place)?;
     for planned in plan.iter().filter(|p| p.write) {
         let area = &found.areas[planned.area];
         if stopped.is_some() {
@@ -1868,9 +2022,9 @@ async fn write(store: &Store, config: &model::Config, args: WriteArgs, update: b
             "memories":planned.inputs.memories.iter().map(|m| json!({"id":m["id"],"title":m["title"]})).collect::<Vec<_>>(),
             "dropped":{"paragraphs":lost.paragraphs,"citations":lost.citations},"reply":checked});
         let text = render(&area.slug, &record, &links_of(area, &found.areas));
-        write_atomic_mode(&path, &text, private)?;
+        write_atomic_mode(&path, &text, private, !default_place)?;
         manifest.articles.insert(area.slug.clone(), record);
-        manifest.save_mode(&dir, &target.name, private)?;
+        manifest.save_mode(&dir, &target.name, private, !default_place)?;
         written.push(area.slug.clone());
     }
     // Unchanged articles: their listed sections follow the areas as they
@@ -1885,7 +2039,7 @@ async fn write(store: &Store, config: &model::Config, args: WriteArgs, update: b
                 continue;
             }
             let text = render(&area.slug, record, &links_of(area, &found.areas));
-            if write_if_changed_mode(&path, &text, private)? {
+            if write_if_changed_mode(&path, &text, private, !default_place)? {
                 rerendered.push(area.slug.clone());
             }
         }
@@ -1917,14 +2071,14 @@ async fn write(store: &Store, config: &model::Config, args: WriteArgs, update: b
         not_ours.push(index_path.clone());
         false
     } else {
-        write_if_changed_mode(&index_path, &index_text, private)?
+        write_if_changed_mode(&index_path, &index_text, private, !default_place)?
     };
     if default_place
         && !entries.is_empty()
         && let Some(parent) = dir.parent()
         && parent.join("index.md").symlink_metadata().is_err()
     {
-        write_atomic_mode(&parent.join("index.md"), POINTER, private)?;
+        write_atomic_mode(&parent.join("index.md"), POINTER, private, false)?;
     }
     if !written.is_empty() || !removed.is_empty() {
         let record = record_sources(store, &target, &entries, &removed);
@@ -1954,7 +2108,7 @@ async fn write(store: &Store, config: &model::Config, args: WriteArgs, update: b
     if !human {
         return crate::cli::print(&report);
     }
-    print!("{}", write_text(&report));
+    print!("{}", crate::fix::printable(&write_text(&report)));
     Ok(())
 }
 
@@ -2255,8 +2409,33 @@ pub fn hook_block(
         Ok(text.into_owned())
     };
     let quote = crate::git_hooks::quote;
+    let folder_text = text(folder)?;
+    #[cfg(windows)]
+    let (shell, root_text, toplevel) = (
+        |path: &Path| -> Result<String> { Ok(text(path)?.replace('\\', "/")) },
+        match crate::git_hooks::git(folder, &["rev-parse", "--show-toplevel"]) {
+            Some(printed) => printed,
+            None => text(folder)?.replace('\\', "/"),
+        },
+        "t=$(git rev-parse --show-toplevel 2>/dev/null) || exit 0",
+    );
+    #[cfg(not(windows))]
+    let (shell, root_text, toplevel) = (
+        text,
+        // Git's top level, as the hook spells it: the project may be a
+        // folder of the repository.
+        match crate::git_hooks::git(folder, &["rev-parse", "--show-toplevel"]) {
+            Some(printed) => {
+                use crate::platform::CanonicalExt;
+                let top = PathBuf::from(printed);
+                text(&top.canonical().unwrap_or(top))?
+            }
+            None => text(folder)?,
+        },
+        "t=$(git rev-parse --show-toplevel 2>/dev/null) && t=$(cd \"$t\" && pwd -P) || exit 0",
+    );
     let data = match data_dir {
-        Some(directory) => format!(" --data-dir {}", quote(&text(directory)?)),
+        Some(directory) => format!(" --data-dir {}", quote(&shell(directory)?)),
         None => String::new(),
     };
     let model = match model {
@@ -2264,23 +2443,25 @@ pub fn hook_block(
         Some(_) => return Err(Error::bad("A model name cannot hold a line break")),
         None => String::new(),
     };
-    let folder_text = text(folder)?;
     Ok(format!(
         "{HOOK_START}{folder_text}
 # Added by graphicle wiki hook on: writes again the wiki articles whose sources changed, in the background, at most {cost} per run. graphicle wiki hook off removes it.
 (
   d=$(git rev-parse --git-dir 2>/dev/null) || exit 0
   [ -d \"$d/rebase-merge\" ] || [ -d \"$d/rebase-apply\" ] && exit 0
+  {toplevel}
+  [ \"$t\" = {root} ] || exit 0
   graphicle={program}
   [ -x \"$graphicle\" ] || graphicle=$(command -v graphicle 2>/dev/null) || exit 0
-  unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_PREFIX
+  unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR GIT_NAMESPACE GIT_PREFIX GIT_CEILING_DIRECTORIES GIT_DISCOVERY_ACROSS_FILESYSTEM GIT_CONFIG GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT
   cd {folder} || exit 0
   \"$graphicle\"{data} wiki update --project {folder} --max-cost {max_cost}{model} --quiet </dev/null >/dev/null 2>&1 &
 )
 {HOOK_END}",
         cost = crate::spend::usd(max_cost),
-        program = quote(&text(program)?),
-        folder = quote(&folder_text),
+        root = quote(&root_text),
+        program = quote(&shell(program)?),
+        folder = quote(&shell(folder)?),
     ))
 }
 
@@ -2337,10 +2518,13 @@ fn hook(store: &Store, config: &model::Config, args: HookArgs) -> Result<()> {
     let repository = crate::git_hooks::repository(&folder)
         .ok_or_else(|| Error::bad(format!("{} is not in a Git repository", folder.display())))?;
     let hooks = repository.hooks.map_err(Error::bad)?;
+    if hooks.exists() {
+        crate::agent_files::ensure_within_root(&hooks, &hooks, false)?;
+    }
     let path = hooks.join("post-commit");
     let on = args.state == "on";
     // As setup leaves it: the file it names may serve other repositories.
-    if path.is_symlink() {
+    if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
         return Err(Error::bad(format!(
             "{} is a symbolic link, so graphicle leaves it alone; in the file it names, {}",
             path.display(),
@@ -2357,7 +2541,13 @@ fn hook(store: &Store, config: &model::Config, args: HookArgs) -> Result<()> {
             }
         )));
     }
-    let existing = std::fs::read_to_string(&path).ok();
+    let path = if hooks.exists() {
+        crate::agent_files::ensure_within_root(&hooks, &path, false)?
+    } else {
+        path
+    };
+    let existed = std::fs::symlink_metadata(&path).is_ok();
+    let existing = crate::agent_files::read_no_follow_string_bounded(&path, 1024 * 1024).ok();
     let block = if on {
         // The cap must hold before a hook runs it.
         if !(args.max_cost.is_finite() && args.max_cost > 0.0) {
@@ -2381,14 +2571,28 @@ fn hook(store: &Store, config: &model::Config, args: HookArgs) -> Result<()> {
     match hook_text(existing.as_deref(), &folder, block.as_deref())? {
         HookChange::Write(text) => {
             std::fs::create_dir_all(&hooks)?;
-            std::fs::write(&path, text)?;
+            crate::agent_files::backup_in(&store.directory, &path)?;
+            crate::agent_files::write(&path, text.as_bytes(), 0o755)?;
+            // Git runs only an executable hook, and an existing file keeps
+            // its permission bits.
             #[cfg(unix)]
-            {
+            if on {
                 use std::os::unix::fs::PermissionsExt;
                 let mut permissions = std::fs::metadata(&path)?.permissions();
                 permissions.set_mode(permissions.mode() | 0o755);
                 std::fs::set_permissions(&path, permissions)?;
             }
+            crate::agent_files::record(
+                &store.directory,
+                crate::agent_files::Change {
+                    path: path.clone(),
+                    kind: "git-hook".into(),
+                    folder: Some(folder.clone()),
+                    project: Some(target.project.clone()),
+                    created: !existed,
+                    ..Default::default()
+                },
+            )?;
             if on {
                 println!(
                     "The post-commit hook runs graphicle wiki update for {} after each commit, at most {} per run ({}).",
@@ -2401,7 +2605,9 @@ fn hook(store: &Store, config: &model::Config, args: HookArgs) -> Result<()> {
             }
         }
         HookChange::Remove => {
-            std::fs::remove_file(&path)?;
+            if !path.is_symlink() {
+                std::fs::remove_file(&path)?;
+            }
             println!(
                 "Removed the wiki block, and {}, which held nothing else.",
                 path.display()
@@ -2942,6 +3148,61 @@ mod tests {
         profile.reasoning_effort = Some("high".into());
         profile.output_limit = 6_000;
         assert_eq!(output_limit(&profile, OUTPUT_TOKENS), 6_000);
+    }
+
+    /// The block runs `wiki update` for a project at the repository's top
+    /// and for one in a folder of it, and not in another repository.
+    #[cfg(unix)]
+    #[test]
+    fn the_hook_block_runs_for_a_project_in_a_folder_of_the_repository() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::{Command, Stdio};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let init = |top: &Path| {
+            std::fs::create_dir_all(top.join("packages/a")).unwrap();
+            let done = Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(top)
+                .status()
+                .unwrap();
+            assert!(done.success());
+        };
+        let (top, other) = (root.join("repo"), root.join("other"));
+        init(&top);
+        init(&other);
+        let program = root.join("program");
+        std::fs::write(
+            &program,
+            "#!/bin/sh\nprintf '%s\\n' \"$4\" > \"$(dirname \"$0\")/$(basename \"$4\").ran\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // The block starts the program in the background with the folder as
+        // the fourth argument (`wiki update --project FOLDER`); `wait`
+        // cannot see a subshell's child, so the file is waited for.
+        let ran = |folder: &Path, at: &Path, wait: u32| {
+            let block = hook_block(folder, &program, None, 0.5, None).unwrap();
+            let status = Command::new("sh")
+                .args(["-c", &block])
+                .current_dir(at)
+                .stdin(Stdio::null())
+                .status()
+                .unwrap();
+            assert!(status.success());
+            let file = root.join(format!(
+                "{}.ran",
+                folder.file_name().unwrap().to_string_lossy()
+            ));
+            (0..wait).any(|_| {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                file.exists()
+            })
+        };
+        let package = top.join("packages/a");
+        assert!(!ran(&package, &other, 5));
+        assert!(ran(&package, &top, 100));
+        assert!(ran(&top, &top, 100));
     }
 
     #[test]

@@ -25,30 +25,81 @@ pub fn cpp_arguments(_path: &Path) -> std::io::Result<Vec<String>> {
 }
 
 /// Blank every cpp `#include` directive while preserving line count and all
-/// other bytes. `-nostdinc` does not block absolute paths or `..` traversal.
+/// other bytes (including line-spliced `#in\\\nclude`, digraph `%:include`,
+/// and trigraph `??=include`).
 pub fn strip_include_directives(source: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(source.len());
-    for (index, line) in source.split(|b| *b == b'\n').enumerate() {
-        if index > 0 {
-            out.push(b'\n');
+    strip_directives_matching(source, |word| word == b"include")
+}
+
+/// Blank any remaining file-reading preprocessor directives (`#include_next`,
+/// `#import`, `#embed`).
+fn strip_all_cpp_file_directives(source: &[u8]) -> Vec<u8> {
+    strip_directives_matching(source, |word| {
+        word.starts_with(b"include") || word == b"import" || word == b"embed"
+    })
+}
+
+fn strip_directives_matching(source: &[u8], match_word: impl Fn(&[u8]) -> bool) -> Vec<u8> {
+    let lines: Vec<&[u8]> = source.split(|b| *b == b'\n').collect();
+    let mut blank_line = vec![false; lines.len()];
+    let mut i = 0;
+    while i < lines.len() {
+        let mut joined = Vec::new();
+        let start = i;
+        loop {
+            let mut seg = lines[i];
+            if seg.ends_with(b"\r") {
+                seg = &seg[..seg.len() - 1];
+            }
+            let continued = if seg.ends_with(b"\\") {
+                seg = &seg[..seg.len() - 1];
+                true
+            } else if seg.ends_with(b"??/") {
+                seg = &seg[..seg.len() - 3];
+                true
+            } else {
+                false
+            };
+            joined.extend_from_slice(seg);
+            if !continued || i + 1 >= lines.len() {
+                break;
+            }
+            i += 1;
         }
-        let mut rest = line;
+        let end = i;
+        let mut rest = joined.as_slice();
         while rest.first().is_some_and(|b| matches!(b, b' ' | b'\t')) {
             rest = &rest[1..];
         }
-        let has_hash = rest.first() == Some(&b'#');
-        if has_hash {
-            rest = &rest[1..];
+        let after_hash = if let Some(after) = rest.strip_prefix(b"#") {
+            Some(after)
+        } else if let Some(after) = rest.strip_prefix(b"%:") {
+            Some(after)
+        } else {
+            rest.strip_prefix(b"??=")
+        };
+        if let Some(mut rest) = after_hash {
             while rest.first().is_some_and(|b| matches!(b, b' ' | b'\t')) {
                 rest = &rest[1..];
             }
+            let word_len = rest
+                .iter()
+                .take_while(|b| b.is_ascii_alphanumeric() || **b == b'_')
+                .count();
+            if match_word(&rest[..word_len]) {
+                for slot in &mut blank_line[start..=end] {
+                    *slot = true;
+                }
+            }
         }
-        let include = has_hash
-            && rest.get(..7).is_some_and(|word| word == b"include")
-            && rest
-                .get(7)
-                .is_none_or(|b| !b.is_ascii_alphanumeric() && *b != b'_');
-        if !include {
+        i += 1;
+    }
+    let mut out = Vec::with_capacity(source.len());
+    for (idx, line) in lines.iter().enumerate() {
+        if idx > 0 {
+            out.push(b'\n');
+        }
+        if !blank_line[idx] {
             out.extend_from_slice(line);
         }
     }
@@ -60,7 +111,12 @@ pub fn strip_include_directives(source: &[u8]) -> Vec<u8> {
 /// directives are evaluated by [`super::fortran_preprocess`], which reads no
 /// file.
 pub fn cpp_preprocess(path: &Path) -> std::io::Result<Vec<u8>> {
+    const MAX_CPP_INPUT_BYTES: usize = 16 << 20;
     let safe = strip_include_directives(&super::base::read_source_bytes(path, true)?);
+    let safe = strip_all_cpp_file_directives(&safe);
+    if safe.len() > MAX_CPP_INPUT_BYTES {
+        return Ok(safe);
+    }
     Ok(super::fortran_preprocess::preprocess(&safe).unwrap_or(safe))
 }
 

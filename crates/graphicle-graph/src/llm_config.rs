@@ -90,7 +90,7 @@ pub fn max_retries(env: &Environment, default: i64) -> i64 {
     resolve_nonnegative(env, "GRAPHICLE_MAX_RETRIES", default, false)
 }
 pub fn max_retry_depth(env: &Environment, default: i64) -> i64 {
-    resolve_nonnegative(env, "GRAPHICLE_MAX_RETRY_DEPTH", default, false)
+    resolve_nonnegative(env, "GRAPHICLE_MAX_RETRY_DEPTH", default, false).min(8)
 }
 pub fn timeout(env: &Environment, default: f64) -> f64 {
     parse_float(get(env, "GRAPHICLE_API_TIMEOUT"))
@@ -258,25 +258,29 @@ pub fn resolve_ollama_base_url(env: &Environment, default: &str) -> String {
     host
 }
 fn url_parts(url: &str) -> Result<(String, String)> {
-    let scheme = url
+    let trimmed = trim(url);
+    let scheme = trimmed
         .split_once(':')
         .map(|(s, _)| s.to_lowercase())
         .unwrap_or_default();
     if !["http", "https"].contains(&scheme.as_str()) {
         return Ok((scheme, String::new()));
     }
-    let parsed = reqwest::Url::parse(url).map_err(|_| "unparseable URL")?;
-    Ok((
-        scheme,
-        parsed
-            .host_str()
-            .unwrap_or("")
-            .trim_matches(['[', ']'])
-            .to_lowercase(),
-    ))
+    let parsed = reqwest::Url::parse(trimmed).map_err(|_| "unparseable URL")?;
+    let host = parsed
+        .host_str()
+        .unwrap_or("")
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.')
+        .to_lowercase();
+    if host.is_empty() {
+        return Err("URL missing host".into());
+    }
+    Ok((scheme, host))
 }
 fn loopback(host: &str) -> bool {
-    ["localhost", "127.0.0.1", "::1"].contains(&host) || host.starts_with("127.")
+    let h = host.trim_matches(['[', ']']).trim_end_matches('.');
+    ["localhost", "127.0.0.1", "::1"].contains(&h) || h.starts_with("127.")
 }
 pub fn provider_base_url_ok(url: &str, name: &str, warn: bool, d: &mut Diagnostics) -> bool {
     let Ok((scheme, host)) = url_parts(url) else {
@@ -298,35 +302,81 @@ pub fn provider_base_url_ok(url: &str, name: &str, warn: bool, d: &mut Diagnosti
         }
         return false;
     }
+    if metadata_host(&host) {
+        if warn {
+            d.stderr.push(format!(
+                "[graphicle] WARNING: provider {} base_url points to a blocked metadata/link-local address; ignoring.",
+                repr_string(name)
+            ))
+        }
+        return false;
+    }
     if warn && scheme == "http" && !loopback(&host) {
         d.stderr.push(format!("[graphicle] WARNING: provider {} sends your corpus to {} over plaintext http. Use https unless this is a trusted local endpoint.",repr_string(name),repr_string(&host)))
     }
     true
 }
+fn ip_is_metadata_or_link_local(ip: IpAddr) -> bool {
+    use std::net::{Ipv4Addr, Ipv6Addr};
+    let ip = match ip {
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => IpAddr::V6(v6),
+        },
+        v4 => v4,
+    };
+    match ip {
+        IpAddr::V4(a) => {
+            a.is_link_local()
+                || a.is_unspecified()
+                || a == Ipv4Addr::new(100, 100, 100, 200)
+                || a == Ipv4Addr::new(169, 254, 169, 254)
+        }
+        IpAddr::V6(a) => {
+            a.is_unicast_link_local()
+                || a.is_unspecified()
+                || a == "fd00:ec2::254".parse::<Ipv6Addr>().unwrap()
+        }
+    }
+}
 pub fn metadata_host_with(host: &str, addresses: &[IpAddr]) -> bool {
-    [
+    let norm = host
+        .trim()
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if [
         "metadata.google.internal",
         "metadata.google.com",
+        "metadata",
         "0.0.0.0",
         "::",
-        "[::]",
+        "169.254.169.254",
+        "100.100.100.200",
+        "fd00:ec2::254",
     ]
-    .contains(&host)
-        || host.starts_with("169.254.")
-        || addresses.iter().any(|ip| match ip {
-            IpAddr::V4(a) => a.is_link_local(),
-            IpAddr::V6(a) => a.is_unicast_link_local(),
-        })
+    .contains(&norm.as_str())
+        || norm.starts_with("169.254.")
+    {
+        return true;
+    }
+    if let Ok(ip) = norm.parse::<IpAddr>()
+        && ip_is_metadata_or_link_local(ip)
+    {
+        return true;
+    }
+    addresses.iter().copied().any(ip_is_metadata_or_link_local)
 }
 pub fn metadata_host(host: &str) -> bool {
     if metadata_host_with(host, &[]) {
         return true;
     }
-    let ips = (host, 0)
+    let norm = host.trim().trim_matches(['[', ']']).trim_end_matches('.');
+    let ips = (norm, 0)
         .to_socket_addrs()
         .map(|v| v.map(|a| a.ip()).collect::<Vec<_>>())
         .unwrap_or_default();
-    metadata_host_with(host, &ips)
+    metadata_host_with(norm, &ips)
 }
 pub fn validate_ollama_url_with(
     url: &str,
@@ -335,19 +385,18 @@ pub fn validate_ollama_url_with(
     d: &mut Diagnostics,
 ) -> Result<()> {
     let Ok((scheme, host)) = url_parts(url) else {
-        if warn {
-            d.stderr.push(format!(
-                "[graphicle] WARNING: OLLAMA_BASE_URL={} is not a parseable URL.",
-                repr_string(url)
-            ))
-        }
-        return Ok(());
+        return Err(format!(
+            "OLLAMA_BASE_URL={} is not a parseable URL.",
+            repr_string(url)
+        )
+        .into());
     };
     if !["http", "https"].contains(&scheme.as_str()) {
-        if warn {
-            d.stderr.push(format!("[graphicle] WARNING: OLLAMA_BASE_URL has unexpected scheme {}; expected http or https.",repr_string(&scheme)))
-        }
-        return Ok(());
+        return Err(format!(
+            "OLLAMA_BASE_URL has unexpected scheme {}; expected http or https.",
+            repr_string(&scheme)
+        )
+        .into());
     }
     if blocked(&host) {
         return Err(format!(
@@ -419,9 +468,12 @@ impl Configuration {
             d.stderr.push(format!("[graphicle] WARNING: ignoring project-local {} (custom providers control where your corpus and API key are sent). Set GRAPHICLE_ALLOW_LOCAL_PROVIDERS=1 to load it.",local.display()))
         }
         for path in local.filter(|_| allow).into_iter().chain([global]) {
-            let Some(data) = std::fs::read_to_string(path)
+            let Ok(bytes) = crate::fsutil::read_local_bounded(path, 1_048_576) else {
+                continue;
+            };
+            let Some(data) = std::str::from_utf8(&bytes)
                 .ok()
-                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                .and_then(|s| serde_json::from_str::<Value>(s).ok())
             else {
                 continue;
             };
@@ -785,5 +837,37 @@ mod tests {
         ] {
             assert_eq!(luna_reasoning_off(base, model), off, "{base} {model}");
         }
+    }
+
+    #[test]
+    fn metadata_hosts_and_invalid_urls_fail_closed() {
+        for blocked in [
+            "169.254.169.254",
+            "169.254.169.254.",
+            "::ffff:169.254.169.254",
+            "100.100.100.200",
+            "fd00:ec2::254",
+            "0.0.0.0",
+            "::",
+            "metadata.google.internal.",
+        ] {
+            assert!(metadata_host(blocked), "{blocked}");
+        }
+        let mut d = Diagnostics::default();
+        assert!(!provider_base_url_ok("not a url", "custom", true, &mut d));
+        assert!(!provider_base_url_ok(
+            "http://[::ffff:169.254.169.254]/v1",
+            "custom",
+            true,
+            &mut d
+        ));
+        assert!(
+            validate_ollama_url_with("ftp://localhost:11434/v1", true, metadata_host, &mut d)
+                .is_err()
+        );
+        let env: Environment = [("GRAPHICLE_MAX_RETRY_DEPTH".into(), "99".into())]
+            .into_iter()
+            .collect();
+        assert_eq!(max_retry_depth(&env, 2), 8);
     }
 }

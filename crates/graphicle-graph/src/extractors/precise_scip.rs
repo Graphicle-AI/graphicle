@@ -32,12 +32,24 @@ pub fn index_paths(root: &Path) -> Vec<PathBuf> {
     let mut out = std::env::var_os("GRAPHICLE_SCIP")
         .map(|v| {
             std::env::split_paths(&v)
-                .filter(|p| !p.as_os_str().is_empty())
+                .filter(|p| {
+                    !p.as_os_str().is_empty()
+                        && crate::fsutil::may_follow(p)
+                        && std::fs::metadata(p).is_ok_and(|m| m.is_file())
+                })
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
     let default = root.join("index.scip");
-    if crate::fsutil::may_follow(&default) && default.is_file() && !out.contains(&default) {
+    let confined = default
+        .canonicalize()
+        .ok()
+        .is_some_and(|c| root.canonicalize().ok().is_some_and(|r| c.starts_with(&r)));
+    if crate::fsutil::may_follow(&default)
+        && confined
+        && std::fs::metadata(&default).is_ok_and(|m| m.is_file())
+        && !out.contains(&default)
+    {
         out.push(default);
     }
     out
@@ -441,9 +453,11 @@ pub fn resolve(
         return confirmed;
     }
     let started = std::time::Instant::now();
+    const MAX_SCIP_BYTES: u64 = 256 * 1024 * 1024;
     let mut indexes = vec![];
     for path in &files {
-        match std::fs::read(path) {
+        let read = crate::fsutil::read_local_bounded(path, MAX_SCIP_BYTES);
+        match read {
             Ok(bytes) => indexes.push(bytes),
             Err(_) => log::warn!("SCIP index not readable: {}", path.display()),
         }
@@ -519,10 +533,21 @@ pub fn resolve(
             let Some(lines) = lines.as_ref() else {
                 continue;
             };
-            for occ in &doc.occurrences {
-                if occ.roles & (DEFINITION | IMPORT) != 0 || occ.symbol.is_empty() {
-                    continue;
-                }
+            let mut ref_indices = (0..doc.occurrences.len())
+                .filter(|&i| {
+                    let occ = &doc.occurrences[i];
+                    occ.roles & (DEFINITION | IMPORT) == 0 && !occ.symbol.is_empty()
+                })
+                .collect::<Vec<_>>();
+            ref_indices.sort_by_key(|&i| {
+                let occ = &doc.occurrences[i];
+                (occ.range.0, occ.range.1)
+            });
+            type CallerSpan = ((usize, usize, usize, usize), String, usize);
+            let mut caller_cursor = 0usize;
+            let mut active_callers: Vec<&CallerSpan> = vec![];
+            for oi in ref_indices {
+                let occ = &doc.occurrences[oi];
                 let (line, start_char, end_line, end_char) = occ.range;
                 let Some(text) = lines.get(end_line) else {
                     continue;
@@ -555,11 +580,17 @@ pub fn resolve(
                 }
                 // Innermost callable whose body contains the reference.
                 let pos = (line, occ.range.1);
-                let Some((_, caller_name, caller_line)) = callers
+                while caller_cursor < callers.len()
+                    && (callers[caller_cursor].0.0, callers[caller_cursor].0.1) <= pos
+                {
+                    active_callers.push(&callers[caller_cursor]);
+                    caller_cursor += 1;
+                }
+                active_callers.retain(|((_sl, _sc, el, ec), _, _)| (*el, *ec) >= pos);
+                let Some((_, caller_name, caller_line)) = active_callers
                     .iter()
-                    .filter(|((sl, sc, el, ec), _, name_line)| {
-                        (*sl, *sc) <= pos && pos <= (*el, *ec) && line >= *name_line
-                    })
+                    .copied()
+                    .filter(|((_, _, _, _), _, name_line)| line >= *name_line)
                     .min_by_key(|((sl, sc, el, ec), _, _)| (el - sl, ec.abs_diff(*sc)))
                 else {
                     continue;

@@ -83,6 +83,14 @@ impl Fixture {
         .unwrap();
     }
     fn run(&self, args: &[&str], input: &str) -> std::process::Output {
+        self.run_with_env(args, input, &[])
+    }
+    fn run_with_env(
+        &self,
+        args: &[&str],
+        input: &str,
+        envs: &[(&str, &std::path::Path)],
+    ) -> std::process::Output {
         let mut command = Command::new(env!("CARGO_BIN_EXE_graphicle"));
         command
             .arg("--data-dir")
@@ -92,6 +100,9 @@ impl Fixture {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        for (k, v) in envs {
+            command.env(k, v);
+        }
         let mut child = crate::fork_guard::spawn(&mut command).unwrap();
         child
             .stdin
@@ -102,9 +113,17 @@ impl Fixture {
         child.wait_with_output().unwrap()
     }
     /// What Claude Code would add to the context for the hook `event`.
-    fn hook(&self, event: &str, mut payload: Value) -> String {
+    fn hook(&self, event: &str, payload: Value) -> String {
+        self.hook_with_env(event, payload, &[])
+    }
+    fn hook_with_env(
+        &self,
+        event: &str,
+        mut payload: Value,
+        envs: &[(&str, &std::path::Path)],
+    ) -> String {
         payload["cwd"] = json!(self.root);
-        let output = self.run(&["hook", "claude-code", event], &payload.to_string());
+        let output = self.run_with_env(&["hook", "claude-code", event], &payload.to_string(), envs);
         assert!(output.status.success(), "{output:?}");
         if output.stdout.is_empty() {
             return String::new();
@@ -145,7 +164,9 @@ fn a_question_about_an_earlier_decision_gets_the_reviewed_ones_that_match() {
 #[test]
 fn the_start_after_a_compaction_quotes_the_sessions_own_requests() {
     let f = Fixture::new(&[("a.md", "Text.")]);
-    let transcript = f.dir.path().join("t.jsonl");
+    let claude_dir = f.dir.path().join(".claude");
+    let transcript = claude_dir.join("projects/test/t.jsonl");
+    std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
     let typed = |text: &str| json!({"type":"user","sessionId":"c-1","message":{"role":"user","content":text}});
     let records = [typed("Move the importer."), typed("Keep its old name.")];
     std::fs::write(
@@ -154,9 +175,10 @@ fn the_start_after_a_compaction_quotes_the_sessions_own_requests() {
     )
     .unwrap();
     let start = |f: &Fixture, source: &str| {
-        f.hook(
+        f.hook_with_env(
             "session-start",
             json!({"source":source,"session_id":"c-1","transcript_path":transcript}),
+            &[("CLAUDE_CONFIG_DIR", &claude_dir)],
         )
     };
     assert!(!start(&f, "compact").contains("Move the importer."));

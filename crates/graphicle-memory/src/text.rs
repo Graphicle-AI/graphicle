@@ -79,38 +79,46 @@ struct PrefixCounts<'a> {
 /// about this size.
 const SEGMENT: usize = 64;
 
+/// The positions at which `text` may be split so that the parts' token counts
+/// add up to the count of the whole, at least `segment` bytes apart, `0`
+/// first, and the anchor of each (`PrefixCounts::anchors`).
+pub(crate) fn split_points(text: &str, segment: usize) -> (Vec<usize>, Vec<usize>) {
+    let bytes = text.as_bytes();
+    let (mut starts, mut anchors) = (vec![0], vec![0]);
+    let mut previous: Option<char> = None;
+    for (i, c) in text.char_indices() {
+        let far = i >= starts[starts.len() - 1] + segment;
+        if far && c == ' ' && previous.is_some_and(|p| !p.is_whitespace()) {
+            starts.push(i);
+            anchors.push(i);
+        } else if far && c == '\n' {
+            let mut j = i + 1;
+            while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+                j += 1;
+            }
+            // Only ASCII bytes are compared, so every offset is a char boundary.
+            if j < bytes.len() && (0x21..=0x7e).contains(&bytes[j]) {
+                starts.push(i + 1);
+                anchors.push(j);
+            }
+        } else if far
+            && c.is_ascii()
+            && previous.is_some_and(|p| {
+                (p.is_ascii_alphabetic() && !c.is_ascii_alphabetic())
+                    || (p.is_ascii_digit() && !c.is_ascii_digit())
+            })
+        {
+            starts.push(i);
+            anchors.push(i);
+        }
+        previous = Some(c);
+    }
+    (starts, anchors)
+}
+
 impl<'a> PrefixCounts<'a> {
     fn new(text: &'a str, segment: usize) -> Self {
-        let bytes = text.as_bytes();
-        let (mut starts, mut anchors) = (vec![0], vec![0]);
-        let mut previous: Option<char> = None;
-        for (i, c) in text.char_indices() {
-            let far = i >= starts[starts.len() - 1] + segment;
-            if far && c == ' ' && previous.is_some_and(|p| !p.is_whitespace()) {
-                starts.push(i);
-                anchors.push(i);
-            } else if far && c == '\n' {
-                let mut j = i + 1;
-                while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
-                    j += 1;
-                }
-                // Only ASCII bytes are compared, so every offset is a char boundary.
-                if j < bytes.len() && (0x21..=0x7e).contains(&bytes[j]) {
-                    starts.push(i + 1);
-                    anchors.push(j);
-                }
-            } else if far
-                && c.is_ascii()
-                && previous.is_some_and(|p| {
-                    (p.is_ascii_alphabetic() && !c.is_ascii_alphabetic())
-                        || (p.is_ascii_digit() && !c.is_ascii_digit())
-                })
-            {
-                starts.push(i);
-                anchors.push(i);
-            }
-            previous = Some(c);
-        }
+        let (starts, anchors) = split_points(text, segment);
         Self {
             text,
             starts,

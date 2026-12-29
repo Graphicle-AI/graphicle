@@ -150,35 +150,80 @@ pub struct Node {
     pub attributes: crate::record::Attributes,
 }
 /// An edge's key: null on a simple graph; on a multigraph the integer the
-/// graph chose or the scalar the caller gave. Four bytes: the value lives
-/// once in the process-wide table (`crate::vtab`), against 72 bytes for an
-/// inline `Value`. It reads as that `&Value` (`Deref`), compares, formats and
-/// serializes exactly as the value does, and two keys are equal exactly when
-/// their values are (the table keeps one id per kind and exact text).
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct EdgeKey(VId);
+/// graph chose or the scalar the caller gave. Usually four bytes (`Interned`,
+/// living once in `crate::vtab`), with an `Owned` scalar fallback when the
+/// value table or single-string cap is reached, against 72 bytes for an inline
+/// `Value`. It reads as that `&Value` (`Deref`), compares, formats and
+/// serializes exactly as the value does.
+#[derive(Clone)]
+pub enum EdgeKey {
+    Interned(VId),
+    Owned(std::sync::Arc<Value>),
+}
 impl EdgeKey {
     /// The key of every simple-graph edge.
-    pub const NULL: Self = Self(VId::NULL);
+    pub const NULL: Self = Self::Interned(VId::NULL);
     /// The key holding the scalar `value`. Arrays and objects cannot be
     /// edge keys and come back unchanged as the error.
     pub fn new(value: Value) -> std::result::Result<Self, Value> {
-        vtab::intern(value).map(Self)
+        if value.is_array() || value.is_object() {
+            return Err(value);
+        }
+        Ok(match vtab::intern(value) {
+            Ok(id) => Self::Interned(id),
+            Err(value) => Self::Owned(std::sync::Arc::new(value)),
+        })
+    }
+    /// Validates scalarness without interning into `vtab` until snapshot
+    /// validation completes.
+    pub(crate) fn new_staged(value: Value) -> std::result::Result<Self, Value> {
+        match value {
+            Value::Null => Ok(Self::Interned(VId::NULL)),
+            Value::Bool(false) => Ok(Self::Interned(VId::FALSE)),
+            Value::Bool(true) => Ok(Self::Interned(VId::TRUE)),
+            Value::Array(_) | Value::Object(_) => Err(value),
+            other => Ok(Self::Owned(std::sync::Arc::new(other))),
+        }
+    }
+    pub(crate) fn intern_staged(&mut self) {
+        if let Self::Owned(arc) = self
+            && let Some(id) = vtab::intern_ref(arc)
+        {
+            *self = Self::Interned(id);
+        }
     }
     /// The key equal to the scalar `value` (cloned only when it is new to
     /// the table); `None` for an array or an object.
     pub fn of(value: &Value) -> Option<Self> {
-        vtab::intern_ref(value).map(Self)
+        if value.is_array() || value.is_object() {
+            return None;
+        }
+        Some(match vtab::intern_ref(value) {
+            Some(id) => Self::Interned(id),
+            None => Self::Owned(std::sync::Arc::new(value.clone())),
+        })
     }
-    /// The key's value, valid for the life of the process.
-    pub fn value(self) -> &'static Value {
-        self.0.value()
+    /// The key's value.
+    pub fn value(&self) -> &Value {
+        match self {
+            Self::Interned(id) => id.value(),
+            Self::Owned(arc) => arc,
+        }
     }
     /// An owned copy of the key's value.
-    pub fn to_value(self) -> Value {
+    pub fn to_value(&self) -> Value {
         self.value().clone()
     }
 }
+impl PartialEq for EdgeKey {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Interned(a), Self::Interned(b)) => a == b,
+            _ => self.value() == other.value(),
+        }
+    }
+}
+impl Eq for EdgeKey {}
 impl Deref for EdgeKey {
     type Target = Value;
     fn deref(&self) -> &Value {
@@ -212,7 +257,10 @@ impl Serialize for EdgeKey {
 }
 impl From<EdgeKey> for Value {
     fn from(key: EdgeKey) -> Self {
-        key.to_value()
+        match key {
+            EdgeKey::Interned(id) => id.value().clone(),
+            EdgeKey::Owned(arc) => std::sync::Arc::try_unwrap(arc).unwrap_or_else(|a| (*a).clone()),
+        }
     }
 }
 #[derive(Clone, Debug)]
@@ -483,6 +531,9 @@ impl Graph {
             ))
         })?;
         // Rows store node ids as u32 and edge ids below `GROUP`.
+        if !attributes.is_object() {
+            return Err(corrupt("graph attributes"));
+        }
         if u32::try_from(n).is_err() || m > GROUP as usize {
             return Err(corrupt("graph size"));
         }
@@ -491,7 +542,7 @@ impl Graph {
             (0..part(n, i))
                 .map(|_| {
                     let id = r.value()?;
-                    let attributes = crate::record::Attributes::read_snapshot(r)?;
+                    let attributes = crate::record::Attributes::read_snapshot_staged(r)?;
                     Ok(Node { id, attributes })
                 })
                 .collect::<Result<Vec<_>>>()
@@ -518,19 +569,27 @@ impl Graph {
                 .map(|_| {
                     Ok(match r.u8()? {
                         0 => None,
-                        1 => Some(Edge {
-                            source: r.index(n)?,
-                            target: r.index(n)?,
-                            // The writer only ever holds scalar keys.
-                            key: EdgeKey::new(r.value()?).map_err(|key| {
+                        1 => {
+                            let source = r.index(n)?;
+                            let target = r.index(n)?;
+                            let key = EdgeKey::new_staged(r.value()?).map_err(|key| {
                                 if key.is_object() {
                                     unhashable()
                                 } else {
                                     corrupt("edge key")
                                 }
-                            })?,
-                            attributes: crate::record::Attributes::read_snapshot(r)?,
-                        }),
+                            })?;
+                            if !multigraph && !key.is_null() {
+                                return Err(corrupt("simple graph edge key"));
+                            }
+                            let attributes = crate::record::Attributes::read_snapshot_staged(r)?;
+                            Some(Edge {
+                                source,
+                                target,
+                                key,
+                                attributes,
+                            })
+                        }
                         _ => return Err(corrupt("edge slot")),
                     })
                 })
@@ -551,6 +610,72 @@ impl Graph {
                 .collect();
         }
         let [adjacency, incoming] = rows;
+        let mut seen = vec![0u8; m];
+        for (u, row) in adjacency.iter().enumerate() {
+            for (v, ids) in row.iter() {
+                if !multigraph && ids.len() != 1 {
+                    return Err(corrupt("simple graph parallel edges"));
+                }
+                for &id in ids {
+                    let slot = id as usize;
+                    let Some(edge) = graph.edges.get(slot).and_then(Option::as_ref) else {
+                        return Err(corrupt("dangling adjacency edge"));
+                    };
+                    let bit = if edge.source == u && edge.target == v {
+                        0x01
+                    } else if !directed && edge.source == v && edge.target == u {
+                        0x02
+                    } else {
+                        return Err(corrupt("adjacency endpoint mismatch"));
+                    };
+                    if seen[slot] & bit != 0 {
+                        return Err(corrupt("duplicate adjacency edge"));
+                    }
+                    seen[slot] |= bit;
+                }
+            }
+        }
+        for (v, row) in incoming.iter().enumerate() {
+            for (u, ids) in row.iter() {
+                if !multigraph && ids.len() != 1 {
+                    return Err(corrupt("simple graph parallel incoming edges"));
+                }
+                for &id in ids {
+                    let slot = id as usize;
+                    let Some(edge) = graph.edges.get(slot).and_then(Option::as_ref) else {
+                        return Err(corrupt("dangling incoming edge"));
+                    };
+                    if edge.source != u || edge.target != v {
+                        return Err(corrupt("incoming endpoint mismatch"));
+                    }
+                    if seen[slot] & 0x04 != 0 {
+                        return Err(corrupt("duplicate incoming edge"));
+                    }
+                    seen[slot] |= 0x04;
+                }
+            }
+        }
+        for (slot, edge) in graph.edges.iter().enumerate() {
+            if let Some(edge) = edge {
+                let expected_adj = if !directed && edge.source != edge.target {
+                    0x03
+                } else {
+                    0x01
+                };
+                if seen[slot] != (expected_adj | 0x04) {
+                    return Err(corrupt("inconsistent edge adjacency"));
+                }
+            }
+        }
+        // Only intern decoded scalars into the process-wide value table after
+        // every graph and adjacency invariant passes.
+        for node in &mut graph.nodes {
+            node.attributes.intern_staged();
+        }
+        for edge in graph.edges.iter_mut().flatten() {
+            edge.key.intern_staged();
+            edge.attributes.intern_staged();
+        }
         graph.adjacency = adjacency;
         graph.incoming = incoming;
         Ok(graph)
@@ -896,7 +1021,7 @@ impl Graph {
                         Ok(Edge {
                             source: endpoint(edge.source)?,
                             target: endpoint(edge.target)?,
-                            key: edge.key,
+                            key: edge.key.clone(),
                             attributes: match only_edge_attribute {
                                 None => edge.attributes.clone(),
                                 Some(name) => edge
@@ -1377,7 +1502,7 @@ impl Graph {
                     Edge {
                         source: edge.source,
                         target: edge.target,
-                        key: edge.key,
+                        key: edge.key.clone(),
                         attributes,
                     }
                 })
@@ -1502,10 +1627,13 @@ mod edge_key_tests {
     #[test]
     #[cfg(target_pointer_width = "64")]
     fn an_edge_slot_is_56_bytes() {
-        // Endpoints 2 x 8, key 4, attributes 32: the key no longer costs a
-        // 72-byte Value, and an empty slot needs no extra tag.
-        assert_eq!(std::mem::size_of::<EdgeKey>(), 4);
-        assert_eq!(std::mem::size_of::<Option<Edge>>(), 56);
+        // Endpoints 2 x 8, key 16, attributes 32: `Option<Edge>` shares the
+        // `Vec` niche so an empty slot needs no extra tag.
+        assert_eq!(std::mem::size_of::<EdgeKey>(), 16);
+        assert_eq!(
+            std::mem::size_of::<Option<Edge>>(),
+            std::mem::size_of::<Edge>()
+        );
     }
 
     #[test]
@@ -1524,9 +1652,9 @@ mod edge_key_tests {
             assert_eq!(&**key, value);
             assert_eq!(*key, *value);
             assert_eq!(*value, *key);
-            assert_eq!(EdgeKey::of(value), Some(*key));
+            assert_eq!(EdgeKey::of(value).as_ref(), Some(key));
             assert_eq!(key.to_value(), *value);
-            assert_eq!(Value::from(*key), *value);
+            assert_eq!(Value::from(key.clone()), *value);
             assert_eq!(key.to_string(), value.to_string());
             assert_eq!(format!("{key:?}"), format!("{value:?}"));
             assert_eq!(format!("{key:#}"), format!("{value:#}"));
@@ -1610,7 +1738,7 @@ mod edge_key_tests {
 
 #[cfg(test)]
 mod induced_tests {
-    use super::Graph;
+    use super::{EdgeKey, Graph};
     use rand::{Rng, SeedableRng};
     use rand_xorshift::XorShiftRng;
     use serde_json::{Value, json};
@@ -1854,12 +1982,12 @@ mod induced_tests {
                         let out: Vec<_> = g
                             .out_edges(i)
                             .into_iter()
-                            .map(|(_, v, e)| (v, e.key))
+                            .map(|(_, v, e)| (v, e.key.clone()))
                             .collect();
                         let inc: Vec<_> = g
                             .in_edges(i)
                             .into_iter()
-                            .map(|(u, _, e)| (u, e.key))
+                            .map(|(u, _, e)| (u, e.key.clone()))
                             .collect();
                         let nb: Vec<_> = g.neighbor_indices(i, false).collect();
                         let pr: Vec<_> = g.neighbor_indices(i, true).collect();
@@ -1893,5 +2021,43 @@ mod induced_tests {
             let _ = crate::snapshot::decode(&flipped);
             flipped[i] ^= 0x5a;
         }
+    }
+
+    #[test]
+    fn snapshot_rejects_invalid_graph_attributes_and_inconsistent_adjacency() {
+        let mut graph = Graph::new(true, false);
+        graph.add_node(json!("a"), serde_json::Map::new()).unwrap();
+        graph.add_node(json!("b"), serde_json::Map::new()).unwrap();
+        graph
+            .add_edge(json!("a"), json!("b"), None, serde_json::Map::new())
+            .unwrap();
+
+        // Non-object graph.attributes must be rejected.
+        let mut bad_attrs = graph.clone();
+        bad_attrs.attributes = json!(null);
+        let index = crate::serve_search::SearchIndex::new(&bad_attrs);
+        let bytes = crate::snapshot::encode(b"", &bad_attrs, &index);
+        assert!(crate::snapshot::decode(&bytes[8..]).is_err());
+
+        // Simple graph with non-null edge key must be rejected.
+        let mut bad_simple_key = graph.clone();
+        bad_simple_key.edges[0].as_mut().unwrap().key = EdgeKey::new(json!(1)).unwrap();
+        let index = crate::serve_search::SearchIndex::new(&bad_simple_key);
+        let bytes = crate::snapshot::encode(b"", &bad_simple_key, &index);
+        assert!(crate::snapshot::decode(&bytes[8..]).is_err());
+
+        // Adjacency referencing a deleted (None) edge slot must be rejected.
+        let mut bad_slot = graph.clone();
+        bad_slot.edges[0] = None;
+        let index = crate::serve_search::SearchIndex::new(&bad_slot);
+        let bytes = crate::snapshot::encode(b"", &bad_slot, &index);
+        assert!(crate::snapshot::decode(&bytes[8..]).is_err());
+
+        // Swapped incoming table (endpoint mismatch) must be rejected.
+        let mut bad_inc = graph;
+        bad_inc.incoming.swap(0, 1);
+        let index = crate::serve_search::SearchIndex::new(&bad_inc);
+        let bytes = crate::snapshot::encode(b"", &bad_inc, &index);
+        assert!(crate::snapshot::decode(&bytes[8..]).is_err());
     }
 }

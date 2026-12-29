@@ -175,19 +175,24 @@ fn marker_stays_near(root: &Path, folder: &Path) -> bool {
 /// elsewhere it may name a folder near the graph ([`marker_stays_near`]);
 /// upstream takes any.
 pub fn section_root(gp: &Path) -> PathBuf {
-    let root = crate::cli_commands::graph_root_for(gp);
     let output = Path::new(crate::paths::OUT_DIR.as_str());
     let parts: Vec<_> = output
         .components()
         .filter(|c| !matches!(c, std::path::Component::CurDir))
         .collect();
-    let parent = gp.parent().unwrap_or(Path::new(""));
+    let parent = gp
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
     let mine: Vec<_> = parent
         .components()
         .filter(|c| !matches!(c, std::path::Component::CurDir))
         .collect();
     if !parts.is_empty()
         && !output.is_absolute()
+        && !parts
+            .iter()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
         && mine.len() >= parts.len()
         && mine[mine.len() - parts.len()..] == parts[..]
     {
@@ -195,17 +200,60 @@ pub fn section_root(gp: &Path) -> PathBuf {
         for _ in 0..parts.len() {
             project = project.parent().unwrap_or(Path::new(""));
         }
-        let inside = match (root.canonicalize(), project.canonicalize()) {
-            (Ok(r), Ok(p)) => r.starts_with(p),
+        let ceiling = if project.as_os_str().is_empty() {
+            PathBuf::from(".")
+        } else {
+            project.to_path_buf()
+        };
+        let root = crate::cli_commands::read_confined_root_marker(
+            &parent.join(".graphicle_root"),
+            &ceiling,
+        )
+        .unwrap_or_else(|| crate::cli_commands::graph_root_for(gp));
+        let inside = match (root.canonicalize(), ceiling.canonicalize()) {
+            (Ok(r), Ok(p)) => {
+                !crate::fsutil::is_unc_like(&r) && crate::fsutil::path_starts_with(&r, &p)
+            }
             _ => false,
         };
-        if !inside {
-            return project.to_path_buf();
+        if inside { root } else { ceiling }
+    } else {
+        let marker = parent.join(".graphicle_root");
+        let root = if crate::fsutil::may_follow(&marker)
+            && let Ok(file) = crate::fsutil::open_no_follow(&marker)
+            && file.metadata().is_ok_and(|m| m.is_file())
+        {
+            use std::io::Read;
+            let mut bytes = Vec::new();
+            let _ = file.take(4097).read_to_end(&mut bytes);
+            if bytes.len() <= 4096 {
+                std::str::from_utf8(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes))
+                    .ok()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !crate::fsutil::is_unc_like(Path::new(s)))
+                    .map(|s| {
+                        let p = Path::new(s);
+                        if p.is_absolute() {
+                            p.to_path_buf()
+                        } else {
+                            parent.join(p)
+                        }
+                    })
+                    .filter(|p| crate::fsutil::may_follow(p) && p.is_dir())
+                    .map(|p| crate::fsutil::resolve_missing(&p).unwrap_or(p))
+            } else {
+                None
+            }
+        } else {
+            None
         }
-    } else if !marker_stays_near(&root, parent) {
-        return parent.to_path_buf();
+        .unwrap_or_else(|| parent.to_path_buf());
+        if marker_stays_near(&root, parent) {
+            root
+        } else {
+            parent.to_path_buf()
+        }
     }
-    root
 }
 
 fn update_hint() -> String {

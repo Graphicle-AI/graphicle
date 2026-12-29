@@ -281,7 +281,7 @@ fn scan_folder(folder: &Path, client: Option<&str>) -> Vec<Change> {
             }
         }
         if let Some((root, exclude)) = agent_files::work_tree(folder)
-            && std::fs::read_to_string(&exclude)
+            && agent_files::read_no_follow_string_bounded(&exclude, 1024 * 1024)
                 .is_ok_and(|text| text.contains(agent_files::EXCLUDE_START))
         {
             found.push(Change {
@@ -302,7 +302,18 @@ fn scan_folder(folder: &Path, client: Option<&str>) -> Vec<Change> {
                 || agent_files::led_out(folder, &change.path).is_none()
         })
         .filter(|change| {
-            !graphicle::path_guard::link_points_remote(&change.path) && change.path.is_file()
+            !graphicle::path_guard::link_points_remote(&change.path)
+                && std::fs::symlink_metadata(&change.path).is_ok_and(|meta| meta.is_file())
+                && change.folder.as_deref().is_none_or(|folder| {
+                    change.kind == "exclude"
+                        || change.kind == "git-hook"
+                        || agent_files::project_file(
+                            folder,
+                            &change.path,
+                            change.kind == "instructions",
+                        )
+                        .is_ok()
+                })
         })
         .collect()
 }
@@ -472,7 +483,7 @@ fn undo_file(path: &Path, targets: &[Target], all: bool, data: &Path) -> Result<
             "a link on the way now leads to another computer; remove the link, then run graphicle disconnect again",
         ));
     }
-    if !path.is_file() || path.is_symlink() {
+    if !std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file()) {
         return Ok(None);
     }
     let created = targets.iter().any(|target| target.change.created);
@@ -484,7 +495,8 @@ fn undo_file(path: &Path, targets: &[Target], all: bool, data: &Path) -> Result<
     let mut removed = Vec::new();
     let (bytes, same, empty): (Vec<u8>, SameAsBackup, bool) = match kind {
         "mcp" | "hooks" | "removed-mcp" => {
-            let raw = std::fs::read_to_string(path).unwrap_or_default();
+            let raw = agent_files::read_no_follow_string_bounded(path, 16 * 1024 * 1024)
+                .unwrap_or_default();
             let Some(mut document) = crate::json_edit::parse(&raw).filter(Value::is_object) else {
                 // A recorded change in a file that is no longer a JSON
                 // object stays recorded, for the next disconnect.
@@ -642,7 +654,7 @@ fn undo_file(path: &Path, targets: &[Target], all: bool, data: &Path) -> Result<
             )
         }
         "instructions" | "git-hook" | "codex" | "removed-codex" | "exclude" => {
-            let Ok(raw) = std::fs::read_to_string(path) else {
+            let Ok(raw) = agent_files::read_no_follow_string_bounded(path, 16 * 1024 * 1024) else {
                 return Ok(None);
             };
             let (mut text, crlf) = unix(&raw);
@@ -857,8 +869,17 @@ pub fn render_disconnect(report: &Value) -> String {
 
 /// `graphicle uninstall [--purge]`: disconnect everywhere, then say how to
 /// remove the program; `--purge` also deletes the data folder after
-/// confirmation (`--yes` without a terminal).
-pub fn uninstall(data: &Path, purge: bool, yes: bool, json_flag: bool) -> Result<()> {
+/// confirmation (`--yes` without a terminal). A PostgreSQL store's schema
+/// is on the server, not in that folder: it stays, and the report says how
+/// to remove it, unless `drop_schema` (`--drop-schema`) asks for it too,
+/// with a question of its own that names the server and the schema.
+pub fn uninstall(
+    data: &Path,
+    purge: bool,
+    drop_schema: bool,
+    yes: bool,
+    json_flag: bool,
+) -> Result<()> {
     let ui = Ui::new(json_flag, yes);
     let env = Environment::current();
     // Confirmed before anything is undone.
@@ -879,6 +900,25 @@ pub fn uninstall(data: &Path, purge: bool, yes: bool, json_flag: bool) -> Result
     } else {
         None
     };
+    // The server and the schema of a PostgreSQL store.
+    let remote = store
+        .as_ref()
+        .filter(|store| store.pool.engine() == crate::db::Engine::Postgres)
+        .map(|store| (server_name(), store.pool.schema.clone()));
+    if drop_schema && remote.is_none() {
+        return Err(Error::bad(
+            "--drop-schema is for a data folder whose store is in PostgreSQL; this one's is not",
+        ));
+    }
+    let drop_confirmed = drop_schema
+        && confirmed
+        && remote.as_ref().is_some_and(|(server, schema)| {
+            yes || ui
+                .ask(&format!(
+                    "Also drop the schema {schema} on the PostgreSQL server {server}, with every project, memory and session in it? Type drop to confirm:"
+                ))
+                .is_some_and(|answer| answer == "drop")
+        });
     let disconnected = disconnect_report(
         store.as_ref(),
         data,
@@ -889,6 +929,15 @@ pub fn uninstall(data: &Path, purge: bool, yes: bool, json_flag: bool) -> Result
         },
         &env,
     )?;
+    // Nothing is dropped for a folder that is then not deleted.
+    let folder = if confirmed {
+        purgeable(data, &env)?
+    } else {
+        None
+    };
+    if drop_confirmed && let Some(store) = &store {
+        store.pool.drop_schema()?;
+    }
     drop(store);
     let executable = std::env::current_exe()?.canonical()?;
     let install = crate::terminal::installed(&executable);
@@ -897,15 +946,77 @@ pub fn uninstall(data: &Path, purge: bool, yes: bool, json_flag: bool) -> Result
             "graphicle graph uninstall removes the code-graph engine's skills and rules, and graphicle graph hook uninstall its Git hooks, in each repository where you installed them",
             "the engine's settings folder ~/.graphicle-graph/ and each project's .graphicle/ folder"]});
     if purge {
-        report["purged"] = json!(confirmed && purge_data(data, &env)?);
+        if let Some(folder) = &folder {
+            std::fs::remove_dir_all(folder)?;
+        }
+        report["purged"] = json!(folder.is_some());
+        if confirmed && let Some((server, schema)) = &remote {
+            report["postgres_schema"] = json!({"server":server,"schema":schema,
+                "state":if drop_confirmed {"dropped"} else {"left"}});
+            if !drop_confirmed {
+                report["postgres_schema"]["remove"] =
+                    json!(format!("DROP SCHEMA \"{schema}\" CASCADE"));
+            }
+        }
     }
     ui.print(&report, render_uninstall)
 }
 
-/// Delete the data folder, when it is one.
-fn purge_data(data: &Path, env: &Environment) -> Result<bool> {
+/// The PostgreSQL server `GRAPHICLE_DATABASE_URL` names, for a person: its
+/// host, port and database, never the user or the password.
+fn server_name() -> String {
+    crate::db::Settings::from_environment()
+        .ok()
+        .and_then(|settings| described_server(&settings.url))
+        .unwrap_or_else(|| "of GRAPHICLE_DATABASE_URL".into())
+}
+
+fn described_server(url: &str) -> Option<String> {
+    // The driver does not know the two modes that check the certificate.
+    let url = url
+        .replace("sslmode=verify-full", "sslmode=require")
+        .replace("sslmode=verify-ca", "sslmode=require");
+    let config: postgres::Config = url.parse().ok()?;
+    let mut hosts: Vec<String> = config
+        .get_hosts()
+        .iter()
+        .map(|host| match host {
+            postgres::config::Host::Tcp(name) => name.clone(),
+            #[cfg(unix)]
+            postgres::config::Host::Unix(folder) => folder.display().to_string(),
+        })
+        .collect();
+    if hosts.is_empty() {
+        hosts = config
+            .get_hostaddrs()
+            .iter()
+            .map(|ip| ip.to_string())
+            .collect();
+    }
+    let ports = config.get_ports();
+    let hosts: Vec<String> = hosts
+        .iter()
+        .enumerate()
+        .map(|(i, host)| match ports.get(i).or(ports.first()) {
+            Some(port) => format!("{host} port {port}"),
+            None => host.clone(),
+        })
+        .collect();
+    let host = if hosts.is_empty() {
+        "localhost".to_string()
+    } else {
+        hosts.join(", ")
+    };
+    Some(match config.get_dbname() {
+        Some(database) => format!("{host} (database {database})"),
+        None => host,
+    })
+}
+
+/// The data folder to delete, checked to be one; `None` when there is none.
+fn purgeable(data: &Path, env: &Environment) -> Result<Option<PathBuf>> {
     if !data.exists() {
-        return Ok(false);
+        return Ok(None);
     }
     let data = data.canonical()?;
     let home = env.home.as_deref().and_then(|home| home.canonical().ok());
@@ -918,8 +1029,7 @@ fn purge_data(data: &Path, env: &Environment) -> Result<bool> {
             data.display()
         )));
     }
-    std::fs::remove_dir_all(&data)?;
-    Ok(true)
+    Ok(Some(data))
 }
 
 /// How to remove this program, for the way it was installed (`method`, as
@@ -1015,6 +1125,21 @@ pub fn render_uninstall(report: &Value) -> String {
             report["data_dir"].as_str().unwrap_or_default()
         )),
     }
+    let remote = &report["postgres_schema"];
+    let (server, schema) = (
+        remote["server"].as_str().unwrap_or_default(),
+        remote["schema"].as_str().unwrap_or_default(),
+    );
+    match remote["state"].as_str() {
+        Some("dropped") => out.push_str(&format!(
+            "Dropped the schema {schema} on the PostgreSQL server {server}.\n"
+        )),
+        Some(_) => out.push_str(&format!(
+            "The store's schema {schema} on the PostgreSQL server {server} was left there, with its data. To remove it, run on that server: {};\n",
+            remote["remove"].as_str().unwrap_or_default()
+        )),
+        None => {}
+    }
     out
 }
 
@@ -1029,6 +1154,19 @@ mod tests {
         assert_eq!(
             removal["command"],
             r"Remove-Item -LiteralPath 'C:\Users\o''neil\bin\graphicle.exe'"
+        );
+    }
+
+    #[test]
+    fn a_server_is_described_without_its_user_and_password() {
+        let named = |url: &str| described_server(url).unwrap();
+        assert_eq!(
+            named("postgresql://ann:s3cret@db.example.com:6432/team?sslmode=verify-full"),
+            "db.example.com port 6432 (database team)"
+        );
+        assert_eq!(
+            named("host=db.example.com user=ann password=s3cret dbname=team"),
+            "db.example.com (database team)"
         );
     }
 

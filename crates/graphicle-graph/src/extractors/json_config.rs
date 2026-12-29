@@ -6,7 +6,6 @@ use crate::{fsutil, ids::normalize_id, io_compat};
 use serde_json::{Value, json};
 use std::{
     collections::HashSet,
-    io::Read,
     path::{Path, PathBuf},
 };
 use tree_sitter::Node;
@@ -375,20 +374,18 @@ impl Extractor<'_> {
 }
 
 pub fn extract_json(path: &Path) -> Value {
-    let mut source = Vec::new();
-    let read = std::fs::File::open(path).and_then(|file| {
-        file.take((JSON_MAX_BYTES + 1) as u64)
-            .read_to_end(&mut source)
-    });
-    if let Err(error) = read {
-        return json!({"nodes":[],"edges":[],"error":io_compat::read_error(&error,path)});
-    }
-    if source.len() > JSON_MAX_BYTES {
-        // Declined by design, like the data-JSON branch: as an error the file
-        // was a failed source the manifest never stamps, re-extracted on every
-        // update (Graphify 0.9.115, #5131).
-        return json!({"nodes":[],"edges":[],"skipped":"json file over 1 MiB (not indexed)"});
-    }
+    let source = match crate::fsutil::read_source_bounded(path, JSON_MAX_BYTES as u64) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
+            // Declined by design, like the data-JSON branch: as an error the file
+            // was a failed source the manifest never stamps, re-extracted on every
+            // update (Graphify 0.9.115, #5131).
+            return json!({"nodes":[],"edges":[],"skipped":"json file over 1 MiB (not indexed)"});
+        }
+        Err(error) => {
+            return json!({"nodes":[],"edges":[],"error":io_compat::read_error(&error,path)});
+        }
+    };
     let mut parser = tree_sitter::Parser::new();
     if let Err(error) = parser.set_language(&tree_sitter_json::LANGUAGE.into()) {
         return json!({"nodes":[],"edges":[],"error":error.to_string()});

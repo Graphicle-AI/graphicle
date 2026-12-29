@@ -746,42 +746,57 @@ pub fn normalize_cpp_cli(source: &[u8]) -> Option<Vec<u8>> {
     static CLI: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(r"\b(?:ref|value)\s+(?:class|struct)\b|\binterface\s+class\b|\bgcnew\b|\[\s*(?:assembly|module)\s*:").unwrap()
     });
+    static REF_VALUE_PREFIX: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+            r"(\b(?:(?:public|private|protected)\s+)?\b(?:ref|value)\s+)(class|struct)\b",
+        )
+        .unwrap()
+    });
+    static INTERFACE_PREFIX: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(\b(?:(?:public|private|protected)\s+)?\binterface\s+)(class)\b")
+            .unwrap()
+    });
+    static GCNEW: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"\bgcnew\b").unwrap());
+    static HANDLE_DELIM: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"([A-Za-z0-9_>])[\^%]\s*[,)\]>;]").unwrap());
+    static HANDLE_IDENT: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(\b[A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)+|\b[A-Z][A-Za-z0-9_]*[a-z][A-Za-z0-9_]*|\b[A-Z]|\b(?:bool|char|wchar_t|short|int|long|float|double|unsigned|signed)|>)[\^%](\s+[A-Za-z_])").unwrap()
+    });
+    static ATTR: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"\[\s*(?:assembly|module)\s*:[^\[\]]*\]").unwrap());
     let text = String::from_utf8_lossy(source);
     if !CLI.is_match(&text) {
         return None;
     }
-    let mut out = text.into_owned();
-    for pat in [
-        r"(?:\b(?:public|private|protected)\s+)?\b(?:ref|value)\s+(?=(?:class|struct)\b)",
-        r"(?:\b(?:public|private|protected)\s+)?\binterface\s+(?=class\b)",
-    ] {
-        let re = fancy_regex::Regex::new(pat).unwrap();
-        out = replaced(&re, out, |c: &fancy_regex::Captures| {
-            blank_text(c.get(0).map_or("", |found| found.as_str()))
-        });
-    }
-    out = regex::Regex::new(r"\bgcnew\b")
-        .unwrap()
-        .replace_all(&out, "new  ")
+    let mut out = REF_VALUE_PREFIX
+        .replace_all(&text, |c: &regex::Captures| {
+            format!("{}{}", blank_text(&c[1]), &c[2])
+        })
         .into_owned();
-    let re = fancy_regex::Regex::new(r"(?<=[A-Za-z0-9_>])[\^%](?=\s*[,)\]>;])").unwrap();
-    out = replaced(&re, out, " ");
-    let re=fancy_regex::Regex::new(r"(\b[A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)+|\b[A-Z][A-Za-z0-9_]*[a-z][A-Za-z0-9_]*|\b[A-Z](?=[\^%])|\b(?:bool|char|wchar_t|short|int|long|float|double|unsigned|signed)|>)[\^%](?=\s+[A-Za-z_])").unwrap();
-    out = replaced(&re, out, "$1 ");
-    out = regex::Regex::new(r"\[\s*(?:assembly|module)\s*:[^\[\]]*\]")
-        .unwrap()
+    out = INTERFACE_PREFIX
+        .replace_all(&out, |c: &regex::Captures| {
+            format!("{}{}", blank_text(&c[1]), &c[2])
+        })
+        .into_owned();
+    out = GCNEW.replace_all(&out, "new  ").into_owned();
+    // The next match may begin with the character this one ended with
+    // (`List<String^>^>`), so each search starts right after the handle.
+    for handle in [&HANDLE_DELIM, &HANDLE_IDENT] {
+        let mut pos = 0;
+        while let Some(c) = handle.captures_at(&out, pos) {
+            let prefix_end = c.get(1).unwrap().end();
+            // SAFETY: `prefix_end` is immediately followed by ASCII `^` or `%`.
+            unsafe {
+                out.as_bytes_mut()[prefix_end] = b' ';
+            }
+            pos = prefix_end + 1;
+        }
+    }
+    out = ATTR
         .replace_all(&out, |c: &regex::Captures| blank_text(&c[0]))
         .into_owned();
     Some(out.into_bytes())
-}
-/// `text` with every match of `re` replaced; `text` as it is when the
-/// expression gives up after its number of steps, which `replace_all` answers
-/// with a panic.
-fn replaced(re: &fancy_regex::Regex, text: String, by: impl fancy_regex::Replacer) -> String {
-    match re.try_replacen(&text, 0, by) {
-        Ok(std::borrow::Cow::Owned(out)) => out,
-        _ => text,
-    }
 }
 /// `_normalize_cpp_export_macros`: blank ALL-CAPS export macros between
 /// `class`/`struct` and the type name (`class MODULE_API Widget : Base`),
@@ -799,20 +814,29 @@ fn replaced(re: &fancy_regex::Regex, text: String, by: impl fancy_regex::Replace
 /// (d48507c9, #5581) neither rule touches a match that starts inside a
 /// comment or a string, char or raw-string literal.
 pub fn normalize_cpp_export_macros(source: &[u8]) -> Vec<u8> {
-    static RE: LazyLock<fancy_regex::Regex> = LazyLock::new(|| {
-        fancy_regex::Regex::new(concat!(
-            r"(?<![A-Za-z0-9_])((?:class|struct)[ \t\r\n]+)",
+    static RE: LazyLock<regex::bytes::Regex> = LazyLock::new(|| {
+        regex::bytes::Regex::new(concat!(
+            r"(?-u)\b((?:class|struct)[ \t\r\n]+)",
             r"((?:[A-Z][A-Z0-9_]*[ \t\r\n]+)+)",
-            r"(?!final[ \t\r\n]*[:{])",
             r"([A-Za-z_][A-Za-z0-9_]*(?:[ \t\r\n]+final)?[ \t\r\n]*)([:{])",
         ))
         .unwrap()
     });
-    // The class rule runs on UTF-8 text only (as before); the declaration
-    // rule is byte-level.
-    let text = std::str::from_utf8(source).unwrap_or("");
     let decl = export_decl_macros(source);
-    let class_matches: Vec<_> = RE.captures_iter(text).map_while(|c| c.ok()).collect();
+    // The macros of a match. When what follows them is only `final`, the last
+    // of the capital words is the type's name (`class MODULE_API UUID final`).
+    let macros = |c: &regex::bytes::Captures| -> usize {
+        let words = &c[2];
+        if c[3].trim_ascii() != b"final" {
+            return words.len();
+        }
+        words
+            .trim_ascii_end()
+            .iter()
+            .rposition(u8::is_ascii_whitespace)
+            .map_or(0, |i| i + 1)
+    };
+    let class_matches: Vec<_> = RE.captures_iter(source).filter(|c| macros(c) > 0).collect();
     if class_matches.is_empty() && decl.is_empty() {
         return source.to_vec();
     }
@@ -835,22 +859,25 @@ pub fn normalize_cpp_export_macros(source: &[u8]) -> Vec<u8> {
             .find(|b| !space(b))
             .is_some_and(|b| *b == b'(');
         // `struct MACRO var{1}`: a brace initialiser, not a class body.
-        let initialiser = &c[4] == "{"
+        let initialiser = c.get(4).is_some_and(|m| m.as_bytes() == b"{")
             && source[whole.end()..]
                 .iter()
                 .find(|b| !space(b))
                 .is_some_and(|b| b"0123456789\"'-".contains(b));
         if is_excluded(whole.start()) || opens_paren || initialiser {
-            out.extend_from_slice(whole.as_str().as_bytes());
+            out.extend_from_slice(whole.as_bytes());
             continue;
         }
-        out.extend_from_slice(c[1].as_bytes());
+        out.extend_from_slice(&c[1]);
+        let (macros, name) = c[2].split_at(macros(&c));
         out.extend(
-            c[2].bytes()
-                .map(|b| if matches!(b, b'\r' | b'\n') { b } else { b' ' }),
+            macros
+                .iter()
+                .map(|&b| if matches!(b, b'\r' | b'\n') { b } else { b' ' }),
         );
-        out.extend_from_slice(c[3].as_bytes());
-        out.extend_from_slice(c[4].as_bytes());
+        out.extend_from_slice(name);
+        out.extend_from_slice(&c[3]);
+        out.extend_from_slice(&c[4]);
     }
     out.extend_from_slice(&source[last..]);
     // The declaration rule reads the class-rule output (same length).

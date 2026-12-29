@@ -26,7 +26,7 @@ use crate::{Result, dedup_strings::whitespace, detect_types, fsutil, io_compat, 
 use serde_json::{Map, Value, json};
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     path::Path,
     sync::{Arc, LazyLock, Mutex, RwLock},
 };
@@ -293,9 +293,18 @@ pub fn load_rc_file(root: &Path) -> Result<RcConfig> {
             "(text of a file outside the project, not shown)".into()
         }
     };
+    const MAX_RC_BYTES: u64 = 64 * 1024;
     let mut bytes = Vec::new();
-    std::io::Read::read_to_end(&mut file, &mut bytes)
-        .map_err(|error| crate::Error::External(io_compat::read_error(&error, &rc_path)))?;
+    std::io::Read::read_to_end(
+        &mut std::io::Read::take(&mut file, MAX_RC_BYTES + 1),
+        &mut bytes,
+    )
+    .map_err(|error| crate::Error::External(io_compat::read_error(&error, &rc_path)))?;
+    if bytes.len() as u64 > MAX_RC_BYTES {
+        return Err(crate::Error::invalid(format!(
+            "Invalid {RC_FILENAME} ({shown_path}): exceeds maximum size of {MAX_RC_BYTES} bytes."
+        )));
+    }
     // utf-8-sig (Graphify 0.9.93, #4538): Windows PowerShell 5.1 and older
     // Notepad save UTF-8 with a BOM, which read as plain UTF-8 became part of
     // the first key and silently dropped it. Decode errors count from after it.
@@ -303,6 +312,7 @@ pub fn load_rc_file(root: &Path) -> Result<RcConfig> {
     let content = std::str::from_utf8(body)
         .map_err(|error| crate::Error::invalid(utf8_error(body, error)))?;
     let mut config = RcConfig::default();
+    let mut lang_indices: HashMap<String, usize> = HashMap::new();
     for (index, raw) in fsutil::split_lines(content).enumerate() {
         let line_num = index + 1;
         let line = py_strip(raw);
@@ -343,7 +353,7 @@ pub fn load_rc_file(root: &Path) -> Result<RcConfig> {
             if depth {
                 config.query_depth = Some(parsed);
             } else {
-                config.query_budget = Some(parsed);
+                config.query_budget = Some(parsed.min(100_000));
             }
         } else if key == "demote_docs" || key == "query_demote_docs" || key == "viz_hulls" {
             let flag = match val.to_lowercase().as_str() {
@@ -379,9 +389,13 @@ pub fn load_rc_file(root: &Path) -> Result<RcConfig> {
                 })
             })?;
             let ext = normalise_ext(ext_part);
-            match config.languages.iter_mut().find(|(known, _)| *known == ext) {
-                Some(slot) => slot.1 = target,
-                None => config.languages.push((ext, target)),
+            match lang_indices.get(&ext).copied() {
+                Some(idx) => config.languages[idx].1 = target,
+                None => {
+                    let idx = config.languages.len();
+                    lang_indices.insert(ext.clone(), idx);
+                    config.languages.push((ext, target));
+                }
             }
         }
     }
@@ -401,8 +415,37 @@ thread_local! {
 /// The overrides most recently set in the process: what a thread that never
 /// set its own sees (an extraction worker started outside [`crate::par`]).
 static PROCESS: LazyLock<RwLock<Arc<LanguageOverrides>>> = LazyLock::new(Default::default);
+const MAX_WARNED_ROOTS: usize = 1024;
+
+#[derive(Default)]
+struct BoundedWarnedRoots {
+    set: HashSet<String>,
+    order: VecDeque<String>,
+}
+
+impl BoundedWarnedRoots {
+    fn insert(&mut self, key: String) -> bool {
+        if self.set.contains(&key) {
+            return false;
+        }
+        if self.order.len() >= MAX_WARNED_ROOTS
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.set.remove(&oldest);
+        }
+        self.set.insert(key.clone());
+        self.order.push_back(key);
+        true
+    }
+
+    fn clear(&mut self) {
+        self.set.clear();
+        self.order.clear();
+    }
+}
+
 /// Roots whose malformed file was already reported (warning dedup only).
-static WARNED_ROOTS: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
+static WARNED_ROOTS: LazyLock<Mutex<BoundedWarnedRoots>> = LazyLock::new(Default::default);
 
 fn active() -> Arc<LanguageOverrides> {
     LOCAL
@@ -426,6 +469,14 @@ impl Snapshot {
         LOCAL.with(|local| *local.borrow_mut() = Some(Arc::clone(&self.0)));
     }
 
+    /// Temporarily install these overrides on a reusable worker thread, restoring
+    /// the prior thread-local slot when dropped so subsequent tasks do not inherit
+    /// stale `.graphiclerc` overrides.
+    pub(crate) fn install_scoped(&self) -> SnapshotGuard {
+        let prev = LOCAL.with(|local| local.borrow_mut().replace(Arc::clone(&self.0)));
+        SnapshotGuard { prev }
+    }
+
     /// What this thread sees now, when it was set anew since these were.
     pub(crate) fn replaced(&self) -> Option<Snapshot> {
         let now = active();
@@ -434,6 +485,17 @@ impl Snapshot {
 
     pub fn overrides(&self) -> &LanguageOverrides {
         &self.0
+    }
+}
+
+pub(crate) struct SnapshotGuard {
+    prev: Option<Arc<LanguageOverrides>>,
+}
+
+impl Drop for SnapshotGuard {
+    fn drop(&mut self) {
+        let prev = self.prev.take();
+        LOCAL.with(|local| *local.borrow_mut() = prev);
     }
 }
 

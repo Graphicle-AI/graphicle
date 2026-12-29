@@ -1,0 +1,90 @@
+--- a/src/scanner.c
++++ b/src/scanner.c
+@@ -94,6 +94,9 @@ static inline void skip(TSLexer *lexer) { lexer->advance(lexer, true); }
+ 
+ bool tree_sitter_python_external_scanner_scan(void *payload, TSLexer *lexer, const bool *valid_symbols) {
+     Scanner *scanner = (Scanner *)payload;
++    if (scanner == NULL) {
++        return false;
++    }
+ 
+     bool error_recovery_mode = valid_symbols[STRING_CONTENT] && valid_symbols[INDENT];
+     bool within_brackets = valid_symbols[CLOSE_BRACE] || valid_symbols[CLOSE_PAREN] || valid_symbols[CLOSE_BRACKET];
+@@ -219,13 +222,19 @@ bool tree_sitter_python_external_scanner_scan(void *payload, TSLexer *lexer, con
+             indent_length = 0;
+             skip(lexer);
+         } else if (lexer->lookahead == ' ') {
+-            indent_length++;
++            if (indent_length < UINT16_MAX) {
++                indent_length++;
++            }
+             skip(lexer);
+         } else if (lexer->lookahead == '\r' || lexer->lookahead == '\f') {
+             indent_length = 0;
+             skip(lexer);
+         } else if (lexer->lookahead == '\t') {
+-            indent_length += 8;
++            if (indent_length <= UINT16_MAX - 8) {
++                indent_length += 8;
++            } else {
++                indent_length = UINT16_MAX;
++            }
+             skip(lexer);
+         } else if (lexer->lookahead == '#' && (valid_symbols[INDENT] || valid_symbols[DEDENT] ||
+                                                valid_symbols[NEWLINE] || valid_symbols[EXCEPT])) {
+@@ -363,6 +372,9 @@ bool tree_sitter_python_external_scanner_scan(void *payload, TSLexer *lexer, con
+ 
+ unsigned tree_sitter_python_external_scanner_serialize(void *payload, char *buffer) {
+     Scanner *scanner = (Scanner *)payload;
++    if (scanner == NULL) {
++        return 0;
++    }
+ 
+     size_t size = 0;
+ 
+@@ -393,17 +405,24 @@ unsigned tree_sitter_python_external_scanner_serialize(void *payload, char *buff
+ 
+ void tree_sitter_python_external_scanner_deserialize(void *payload, const char *buffer, unsigned length) {
+     Scanner *scanner = (Scanner *)payload;
++    if (scanner == NULL) {
++        return;
++    }
+ 
+     array_delete(&scanner->delimiters);
+     array_delete(&scanner->indents);
+     array_push(&scanner->indents, 0);
++    scanner->inside_interpolated_string = false;
+ 
+-    if (length > 0) {
++    if (length >= 2 && buffer != NULL) {
+         size_t size = 0;
+ 
+         scanner->inside_interpolated_string = (bool)buffer[size++];
+ 
+         size_t delimiter_count = (uint8_t)buffer[size++];
++        if (delimiter_count > length - size) {
++            delimiter_count = length - size;
++        }
+         if (delimiter_count > 0) {
+             array_reserve(&scanner->delimiters, delimiter_count);
+             scanner->delimiters.size = delimiter_count;
+@@ -425,6 +444,9 @@ void *tree_sitter_python_external_scanner_create() {
+     assert(sizeof(Delimiter) == sizeof(char));
+ #endif
+     Scanner *scanner = calloc(1, sizeof(Scanner));
++    if (scanner == NULL) {
++        return NULL;
++    }
+     array_init(&scanner->indents);
+     array_init(&scanner->delimiters);
+     tree_sitter_python_external_scanner_deserialize(scanner, NULL, 0);
+@@ -433,6 +455,9 @@ void *tree_sitter_python_external_scanner_create() {
+ 
+ void tree_sitter_python_external_scanner_destroy(void *payload) {
+     Scanner *scanner = (Scanner *)payload;
++    if (scanner == NULL) {
++        return;
++    }
+     array_delete(&scanner->indents);
+     array_delete(&scanner->delimiters);
+     free(scanner);

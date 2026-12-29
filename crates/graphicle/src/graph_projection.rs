@@ -47,19 +47,16 @@ const YAML_IN_CODE_GRAPH: bool = false;
 /// Whether the projection reads `path` (see [`YAML_IN_CODE_GRAPH`]): not a
 /// file the engine reads with its YAML key extractor. The package manifests
 /// `apm.yml` and `apm.yaml` have an extractor of their own (a package node
-/// and its dependencies), as in 0.1.6, and stay. Only a `.yaml` or `.yml`
-/// name is looked up, so no other file is read for its extractor (a header's
-/// is decided by its content).
+/// and its dependencies), as in 0.1.6, and stay. Files whose effective suffix
+/// (including `.graphiclerc` overrides) resolves to YAML are checked without
+/// reading file contents.
 fn projected(path: &Path) -> bool {
     if YAML_IN_CODE_GRAPH {
         return true;
     }
-    let name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().to_ascii_lowercase())
-        .unwrap_or_default();
-    !((name.ends_with(".yaml") || name.ends_with(".yml"))
-        && graphicle::extract::get_extractor(path).as_deref() == Some("yaml"))
+    let suffix = graphicle::rcfile::effective_suffix(path).to_ascii_lowercase();
+    !((suffix == ".yaml" || suffix == ".yml")
+        && graphicle::extract::get_extractor_with(path, false).as_deref() == Some("yaml"))
 }
 
 /// The graph format of the linked engine: the Graphify release its extraction
@@ -155,6 +152,31 @@ pub fn build_graph(db: &Connection, repository: &str) -> Result<(String, Graph)>
     Ok((episode, graph))
 }
 
+/// Sharded extraction lock keyed by `(repository_id, cache_key)` so unrelated
+/// repositories and caches extract concurrently without contending on one global mutex.
+fn extraction_lock(repository: &str, cache: Option<&Path>) -> std::sync::Arc<Mutex<()>> {
+    use std::sync::{Arc, Weak};
+    type ShardLockMap = Mutex<HashMap<(String, String), Weak<Mutex<()>>>>;
+    static SHARDS: OnceLock<ShardLockMap> = OnceLock::new();
+    let key = (
+        repository.to_string(),
+        cache
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+    );
+    let mut map = SHARDS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    map.retain(|_, lock| lock.strong_count() > 0);
+    if let Some(lock) = map.get(&key).and_then(Weak::upgrade) {
+        return lock;
+    }
+    let lock = Arc::new(Mutex::new(()));
+    map.insert(key, Arc::downgrade(&lock));
+    lock
+}
+
 /// `build_graph` plus the extraction cache report of this run
 /// (`{cached, changed, unchanged, unsupported}`). The report describes the
 /// run, not the graph, so it is stored with the episode rather than inside
@@ -165,15 +187,24 @@ pub fn build_graph_with_report(
 ) -> Result<(String, Graph, Value)> {
     let heads = crate::store::heads(db, repository)?;
     let episode = episode_of(&heads);
-    // Keep the materialization root stable so the file-description and
-    // root-sensitive resolver caches can actually be reused. Serialize before
-    // preparing it: another build must not mutate files during extraction.
-    static EXTRACTION: Mutex<()> = Mutex::new(());
-    let _serial = EXTRACTION.lock().unwrap_or_else(PoisonError::into_inner);
     let cache = cache_root(db, repository);
+    let shard = extraction_lock(repository, cache.as_deref());
+    let _serial = shard.lock().unwrap_or_else(PoisonError::into_inner);
     let dir = crate::phase::phase("graph_materialize", || {
         crate::graph_materialize::prepare(db, repository, &heads, cache.as_deref())
     })?;
+    let scope = identity_scope(db, repository)?;
+    build_graph_from_materialized(&heads, episode, dir, cache.as_deref(), &scope, repository)
+}
+
+fn build_graph_from_materialized(
+    heads: &BTreeMap<String, String>,
+    episode: String,
+    dir: crate::graph_materialize::SourceTree,
+    cache: Option<&Path>,
+    scope: &str,
+    repository: &str,
+) -> Result<(String, Graph, Value)> {
     // Canonical root: node identities derive from paths relative to it, and a
     // root that crosses a symlink would make cached and fresh records diverge.
     let root = dir.path().canonical()?;
@@ -186,7 +217,7 @@ pub fn build_graph_with_report(
         .filter(|p| projected(p))
         .collect();
     // A contended cross-process cache gets an isolated uncached tree.
-    let cache = cache.filter(|_| dir.report.cached);
+    let cache = cache.map(|p| p.to_path_buf()).filter(|_| dir.report.cached);
     if let Some(cache) = &cache {
         std::fs::create_dir_all(cache)?;
     }
@@ -249,12 +280,11 @@ pub fn build_graph_with_report(
     // `stable_id` and a content `revision`; every edge its `derivation`.
     // A PR scratch project's ids are scoped by its folder project, so a symbol has one `stable_id` in both; its nodes still name the
     // scratch project as their `repo`, where their episode is recorded.
-    let scope = identity_scope(db, repository)?;
     crate::phase::phase("graph_identity", || {
         identity::annotate(
             &mut graph,
             &IdentityOptions {
-                repo: scope.clone(),
+                repo: scope.to_string(),
                 root: Some(root.clone()),
                 strip_prefix: Some(root.to_string_lossy().into_owned()),
                 sources: BTreeMap::new(),
@@ -984,6 +1014,41 @@ pub fn load(db: &Connection, repository: &str, episode: &str) -> Result<Graph> {
     } else {
         json!({})
     };
+    let is_latest = sequences.values().copied().max() == Some(sequence);
+    if is_latest {
+        let mut select = db.prepare_cached(
+            "SELECT node_id,attributes FROM gf_nodes WHERE repository_id=? AND valid_to_episode IS NULL ORDER BY id",
+        )?;
+        let mut nodes = select.query([repository])?;
+        while let Some(node) = nodes.next()? {
+            let mut fields: Map<String, Value> = serde_json::from_str(column_str(node, 1)?)?;
+            fields.shift_remove("id");
+            graph.add_node(json!(column_str(node, 0)?), fields)?;
+        }
+        drop(nodes);
+        let mut select = db.prepare_cached(
+            "SELECT source,target,key,attributes FROM gf_edges WHERE repository_id=? AND valid_to_episode IS NULL ORDER BY id",
+        )?;
+        let mut edges = select.query([repository])?;
+        while let Some(edge) = edges.next()? {
+            let mut fields: Map<String, Value> = serde_json::from_str(column_str(edge, 3)?)?;
+            fields.shift_remove("source");
+            fields.shift_remove("target");
+            let key = if multigraph {
+                fields.shift_remove("key");
+                Some(edge_key_value(column_str(edge, 2)?))
+            } else {
+                None
+            };
+            graph.add_edge(
+                json!(column_str(edge, 0)?),
+                json!(column_str(edge, 1)?),
+                key,
+                fields,
+            )?;
+        }
+        return Ok(graph);
+    }
     let mut select = db.prepare_cached(
         "SELECT node_id,attributes,valid_from_episode,valid_to_episode FROM gf_nodes WHERE repository_id=? ORDER BY id",
     )?;
@@ -1042,6 +1107,27 @@ pub fn resident(db: &Connection, repository: &str, episode: &str) -> Result<Grap
         return Ok(handle);
     }
     let handle = GraphHandle::new(load(db, repository, episode)?);
+    registry().open(handle.clone(), Some(&reference));
+    Ok(handle)
+}
+
+/// [`resident`] via `store`, reading from a short read snapshot and opening the
+/// in-memory registry/search index outside any open database transaction.
+pub fn load_resident(store: &Store, repository: &str, episode: &str) -> Result<GraphHandle> {
+    let reference = graph_ref(repository, episode);
+    if let Ok(handle) = registry().get(&reference) {
+        return Ok(handle);
+    }
+    if let Some((graph, index)) = crate::phase::phase("graph_saved_read", || {
+        store.read(|db| Ok(crate::query_graph::read(db, repository, episode)))
+    })? {
+        let handle = GraphHandle::new(graph);
+        registry().open(handle.clone(), Some(&reference));
+        graphicle_memory::graph::retrieval::install_index(&reference, &handle, index);
+        return Ok(handle);
+    }
+    let graph = store.read(|db| load(db, repository, episode))?;
+    let handle = GraphHandle::new(graph);
     registry().open(handle.clone(), Some(&reference));
     Ok(handle)
 }
@@ -1353,6 +1439,70 @@ pub fn project_prebuilt(
     }
 }
 
+pub fn prebuild_store(store: &Store, repository: &str) -> Result<Option<Built>> {
+    enum Step {
+        Recorded(String),
+        NeedCache(Option<PathBuf>),
+    }
+    let step = store.read(|db| {
+        let episode = current_episode(db, repository)?;
+        if episode_row(db, repository, &episode)?.is_some() {
+            return Ok(Step::Recorded(episode));
+        }
+        Ok(Step::NeedCache(cache_root(db, repository)))
+    })?;
+    let cache = match step {
+        Step::Recorded(episode) => {
+            load_resident(store, repository, &episode)?;
+            return Ok(None);
+        }
+        Step::NeedCache(cache) => cache,
+    };
+    let shard = extraction_lock(repository, cache.as_deref());
+    let _serial = shard.lock().unwrap_or_else(PoisonError::into_inner);
+    enum Prepared {
+        Recorded(String),
+        Ready(
+            BTreeMap<String, String>,
+            String,
+            crate::graph_materialize::SourceTree,
+            Option<PathBuf>,
+            String,
+        ),
+    }
+    let prepared = store.read(|db| {
+        let heads = crate::store::heads(db, repository)?;
+        let episode = episode_of(&heads);
+        if episode_row(db, repository, &episode)?.is_some() {
+            return Ok(Prepared::Recorded(episode));
+        }
+        let cache = cache_root(db, repository);
+        let dir = crate::phase::phase("graph_materialize", || {
+            crate::graph_materialize::prepare(db, repository, &heads, cache.as_deref())
+        })?;
+        let scope = identity_scope(db, repository)?;
+        Ok(Prepared::Ready(heads, episode, dir, cache, scope))
+    })?;
+    match prepared {
+        Prepared::Recorded(episode) => {
+            load_resident(store, repository, &episode)?;
+            Ok(None)
+        }
+        Prepared::Ready(heads, episode, dir, cache, scope) => {
+            Ok(Some(crate::phase::phase("graph_build", || {
+                build_graph_from_materialized(
+                    &heads,
+                    episode,
+                    dir,
+                    cache.as_deref(),
+                    &scope,
+                    repository,
+                )
+            })?))
+        }
+    }
+}
+
 /// Read the head set under the caller's authority, build outside SQLite, then
 /// persist if the head set is still the same and nobody recorded it first.
 pub fn project_store(
@@ -1361,19 +1511,111 @@ pub fn project_store(
     token: &str,
     repository: &str,
 ) -> Result<ProjectionInfo> {
-    let (identifier, built) = store.authorized_read(workspace, token, "read", |db, p| {
+    enum Initial {
+        Recorded(String),
+        NeedCache(Option<PathBuf>),
+    }
+    let (identifier, initial) = store.authorized_read(workspace, token, "read", |db, p| {
         let repository = repo(db, p, repository)?;
         let identifier = s(&repository, "id").to_string();
         let episode = current_episode(db, &identifier)?;
         if episode_row(db, &identifier, &episode)?.is_some() {
-            resident(db, &identifier, &episode)?;
-            return Ok((identifier, None));
+            return Ok((identifier, Initial::Recorded(episode)));
         }
-        let built =
-            crate::phase::phase("graph_build", || build_graph_with_report(db, &identifier))?;
-        Ok((identifier, Some(built)))
+        let root = cache_root(db, &identifier);
+        Ok((identifier, Initial::NeedCache(root)))
     })?;
-    store.authorized(workspace, token, "read", |db, p| {
+    let mut recorded_episode = None;
+    let built = match initial {
+        Initial::Recorded(episode) => {
+            recorded_episode = Some(episode);
+            None
+        }
+        Initial::NeedCache(cache) => {
+            if crate::db::read_only() {
+                return Err(crate::db::Error::Other(crate::db::READ_ONLY_REFUSAL.into()).into());
+            }
+            let shard = extraction_lock(&identifier, cache.as_deref());
+            let _serial = shard.lock().unwrap_or_else(PoisonError::into_inner);
+            enum Prepared {
+                Recorded(String),
+                Ready(
+                    BTreeMap<String, String>,
+                    String,
+                    crate::graph_materialize::SourceTree,
+                    Option<PathBuf>,
+                    String,
+                ),
+            }
+            let prepared = store.authorized_read(workspace, token, "read", |db, p| {
+                let repository = repo(db, p, &identifier)?;
+                let id = s(&repository, "id");
+                let heads = crate::store::heads(db, id)?;
+                let episode = episode_of(&heads);
+                if episode_row(db, id, &episode)?.is_some() {
+                    return Ok(Prepared::Recorded(episode));
+                }
+                let cache = cache_root(db, id);
+                let dir = crate::phase::phase("graph_materialize", || {
+                    crate::graph_materialize::prepare(db, id, &heads, cache.as_deref())
+                })?;
+                let scope = identity_scope(db, id)?;
+                Ok(Prepared::Ready(heads, episode, dir, cache, scope))
+            })?;
+            match prepared {
+                Prepared::Recorded(episode) => {
+                    recorded_episode = Some(episode);
+                    None
+                }
+                Prepared::Ready(heads, episode, dir, cache, scope) => {
+                    Some(crate::phase::phase("graph_build", || {
+                        build_graph_from_materialized(
+                            &heads,
+                            episode,
+                            dir,
+                            cache.as_deref(),
+                            &scope,
+                            &identifier,
+                        )
+                    })?)
+                }
+            }
+        }
+    };
+    if let Some(episode) = recorded_episode {
+        load_resident(store, &identifier, &episode)?;
+    }
+    if built.is_none() {
+        let ready = store.authorized_read(workspace, token, "read", |db, p| {
+            let repository = repo(db, p, &identifier)?;
+            let id = s(&repository, "id");
+            let current = current_episode(db, id)?;
+            if episode_row(db, id, &current)?.is_none() {
+                return Err(Error::conflict("Repository changed while projecting"));
+            }
+            let symbols_ok =
+                crate::symbols::table_episode(db, id)?.as_deref() == Some(current.as_str());
+            let prefix = format!("{id}:");
+            let has_stale = one(
+                db,
+                "SELECT 1 AS yes FROM gf_stale WHERE workspace=? AND kind=? AND substr(id,1,length(?))=? LIMIT 1",
+                params![workspace, crate::invalidation::GRAPH_NODE, &prefix, &prefix],
+            )?
+            .is_some();
+            if crate::db::read_only() || (symbols_ok && !has_stale) {
+                return Ok(Some(info(db, id, &current, true)?));
+            }
+            Ok(None)
+        })?;
+        if let Some(done) = ready {
+            return Ok(done);
+        }
+    }
+    enum PersistOutcome {
+        Done(ProjectionInfo),
+        NeedResident(String, ProjectionInfo),
+    }
+    let outcome = store.authorized(workspace, token, "read", |db, p| {
         let repository = repo(db, p, &identifier)?;
         let identifier = s(&repository, "id");
         let current = current_episode(db, identifier)?;
@@ -1382,25 +1624,33 @@ pub fn project_store(
                 let recorded = crate::phase::phase("graph_persist", || {
                     persist_with_report(db, identifier, &episode, &graph, Some(&extraction))
                 })?;
+                let details = info(db, identifier, &episode, !recorded)?;
                 if recorded {
                     registry().open(
                         GraphHandle::new(graph),
                         Some(&graph_ref(identifier, &episode)),
                     );
+                    Ok(PersistOutcome::Done(details))
                 } else {
-                    resident(db, identifier, &episode)?;
                     clear_stale_when_current(db, identifier)?;
+                    Ok(PersistOutcome::NeedResident(episode, details))
                 }
-                info(db, identifier, &episode, !recorded)
             }
             Some(_) => Err(Error::conflict("Repository changed while projecting")),
             None => {
                 crate::symbols::ensure(db, identifier, &current)?;
                 clear_stale_when_current(db, identifier)?;
-                info(db, identifier, &current, true)
+                Ok(PersistOutcome::Done(info(db, identifier, &current, true)?))
             }
         }
-    })
+    })?;
+    match outcome {
+        PersistOutcome::Done(details) => Ok(details),
+        PersistOutcome::NeedResident(episode, details) => {
+            load_resident(store, &identifier, &episode)?;
+            Ok(details)
+        }
+    }
 }
 
 impl Store {
@@ -1667,6 +1917,15 @@ pub fn set_repo_access(
          VALUES(?,?,?,?,?) ON CONFLICT(repository_id,credential_id) DO UPDATE SET state=excluded.state,created_at=excluded.created_at",
         params![workspace, repository, credential, state, now()],
     )?;
+    if state == "revoked" {
+        db.execute(
+            "UPDATE am_jobs SET state='cancelled',error='Repository access revoked',updated_at=?1 \
+             WHERE EXISTS (SELECT 1 FROM credentials c WHERE c.id=?2 AND c.workspace_id=?3 AND c.capability_hash=am_jobs.principal_hash AND am_jobs.memory_namespace IS NOT DISTINCT FROM c.memory_namespace) \
+             AND state IN ('queued','retry') \
+             AND (repository_id=?4 OR repository_id IN (SELECT repository_id FROM repo_pr_scratch WHERE project_id=?4))",
+            params![now(), credential, workspace, repository],
+        )?;
+    }
     Ok(())
 }
 
@@ -1688,19 +1947,26 @@ fn is_manifest(relpath: &str) -> bool {
             .any(|dir| relpath.starts_with(dir) || relpath.contains(&format!("/{dir}")))
 }
 
-/// Package manifests of the repository's current head set.
+/// Package manifests of the repository's current head set, loaded in one
+/// batched `repo_objects` query instead of one round trip per manifest.
 pub fn manifests(
     db: &Connection,
     repository: &str,
     heads: &BTreeMap<String, String>,
 ) -> Result<Vec<PackageManifest>> {
-    let mut out = Vec::new();
-    for (relpath, sha) in heads {
-        if !is_manifest(relpath) {
-            continue;
-        }
-        if let Some(text) = blob(db, repository, sha)? {
-            out.push(PackageManifest::new(relpath.clone(), text));
+    let wanted: Vec<(&String, &String)> = heads
+        .iter()
+        .filter(|(relpath, _)| is_manifest(relpath))
+        .collect();
+    if wanted.is_empty() {
+        return Ok(Vec::new());
+    }
+    let shas: Vec<&str> = wanted.iter().map(|(_, sha)| sha.as_str()).collect();
+    let blobs = crate::store::blobs_batch(db, repository, &shas)?;
+    let mut out = Vec::with_capacity(wanted.len());
+    for (relpath, sha) in wanted {
+        if let Some(text) = blobs.get(sha) {
+            out.push(PackageManifest::new(relpath.clone(), text.clone()));
         }
     }
     Ok(out)
@@ -1958,7 +2224,8 @@ impl Store {
     /// Link imports across all repositories of the workspace (`graph.link`),
     /// then run the `link` job's document step now
     /// ([`crate::doc_links::relink`]): its summary, or its error, is the
-    /// result's `documents`.
+    /// result's `documents`. A key without `collect` links the imports alone;
+    /// `documents` then says that they were left out.
     pub fn graph_link(&self, workspace: &str, token: &str) -> Result<Value> {
         self.graph_link_with(workspace, token, crate::import_links::link)
     }
@@ -1969,9 +2236,26 @@ impl Store {
         self.graph_link_with(workspace, token, crate::import_links::link_full)
     }
     fn graph_link_with(&self, workspace: &str, token: &str, pass: LinkPass) -> Result<Value> {
+        if crate::db::read_only() {
+            return Err(crate::db::Error::Other(crate::db::READ_ONLY_REFUSAL.into()).into());
+        }
         let principal =
             self.authorized_read(workspace, token, "read", |_, p| Ok(p.hash.clone()))?;
         let mut result = pass(self, workspace, &principal, &|_| Ok(()))?;
+        if result["persisted"] != true || result["hidden_repositories"].as_u64().unwrap_or(0) > 0 {
+            result["documents"] = json!({"persisted": false, "skipped": "hidden_repositories"});
+            return Ok(result);
+        }
+        if let Err(error) = self.authorized_read(workspace, token, "collect", |_, _| Ok(())) {
+            if error.status != axum::http::StatusCode::FORBIDDEN {
+                return Err(error);
+            }
+            // The imports are linked by now, so a key that may still read
+            // gets their result.
+            self.authorized_read(workspace, token, "read", |_, _| Ok(()))?;
+            result["documents"] = json!({"persisted": false, "skipped": "collect_permission"});
+            return Ok(result);
+        }
         result["documents"] =
             match crate::doc_links::relink(self, workspace, &principal, |_| Ok(())) {
                 Ok(summary) => summary,

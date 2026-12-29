@@ -6,7 +6,7 @@ use crate::{
     fsutil, io_compat, regex_compat, security,
 };
 use serde_json::{Map, Value, json};
-use std::{collections::HashSet, fs::File, io::Read, path::Path, sync::LazyLock};
+use std::{collections::HashSet, path::Path, sync::LazyLock};
 
 pub const MCP_CONFIG_FILENAMES: &[&str] = &[
     ".mcp.json",
@@ -153,16 +153,18 @@ impl Output<'_> {
     }
 }
 pub fn extract_mcp_config(path: &Path) -> Value {
-    let mut raw = vec![];
-    if let Err(e) = File::open(path).and_then(|f| f.take(MAX_BYTES + 1).read_to_end(&mut raw)) {
-        return error(format!(
-            "mcp_ingest read error: {}",
-            io_compat::read_error(&e, path)
-        ));
-    }
-    if raw.len() as u64 > MAX_BYTES {
-        return refused("mcp config too large to index");
-    }
+    let raw = match fsutil::read_source_bounded(path, MAX_BYTES) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+            return refused("mcp config too large to index");
+        }
+        Err(e) => {
+            return error(format!(
+                "mcp_ingest read error: {}",
+                io_compat::read_error(&e, path)
+            ));
+        }
+    };
     let text = match std::str::from_utf8(&raw) {
         Ok(text) => text,
         Err(e) => return refused(format!("mcp_ingest decode error: {}", utf8_error(&raw, e))),

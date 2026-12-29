@@ -108,9 +108,26 @@ pub fn neutralise_sentinels(text: &str) -> String {
 pub fn wrap_untrusted(rel: &str, content: &str) -> String {
     wrap_excerpt(rel, content, content)
 }
+/// A path as the value of an attribute. `&` stays as it is: the model repeats
+/// the path as `source_file`, and `R&amp;D.md` names no file.
+fn escape_xml_attr(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("&quot;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '\n' | '\r' | '\t' => out.push(' '),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
 /// [`wrap_untrusted`] of an excerpt whose text without the credentials its
 /// cut splits is `shown`; the hash covers `content`.
 fn wrap_excerpt(rel: &str, content: &str, shown: &str) -> String {
+    let rel = escape_xml_attr(rel);
     format!(
         "<untrusted_source path=\"{rel}\" sha256=\"{:x}\">\n{}\n</untrusted_source>",
         Sha256::digest(content.as_bytes()),
@@ -167,6 +184,13 @@ pub fn read_files(
         if links_to_secret(p, &safe) {
             d.stderr.push(format!(
                 "[graphicle] skipping {}: symlink to a sensitive file",
+                p.display()
+            ));
+            continue;
+        }
+        if crate::detect_types::is_sensitive(&safe) {
+            d.stderr.push(format!(
+                "[graphicle] skipping {}: sensitive target file",
                 p.display()
             ));
             continue;
@@ -245,6 +269,7 @@ pub fn bind_node_evidence(
         return 0;
     }
     let by_path = dispatched_source(units, root, source);
+    let share_home = fsutil::share_home(root);
     let mut count = 0;
     for n in nodes {
         if n["file_type"].as_str() != Some("code") {
@@ -261,7 +286,10 @@ pub fn bind_node_evidence(
         };
         // The source is the model's word: not looked at on another machine
         // (GHSA-g6c9-j4vm-mwq4).
-        if !crate::stored_paths::admitted(Some(root), &p) {
+        if !crate::stored_paths::admitted(Some(root), &p)
+            || fsutil::leaves_share(share_home.as_deref(), &p)
+            || !fsutil::may_follow(&p)
+        {
             continue;
         }
         let Some(text) = fsutil::resolve_missing(&p)
@@ -331,6 +359,15 @@ pub fn partition(units: &[Unit]) -> (Vec<Unit>, Vec<PathBuf>) {
     }
     (text, images)
 }
+fn valid_image_magic(bytes: &[u8], media_type: &str) -> bool {
+    match media_type {
+        "image/png" => bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]),
+        "image/jpeg" => bytes.starts_with(&[0xff, 0xd8, 0xff]),
+        "image/gif" => bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a"),
+        "image/webp" => bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP",
+        _ => false,
+    }
+}
 pub fn build_image_refs(
     paths: &[PathBuf],
     root: &Path,
@@ -353,6 +390,13 @@ pub fn build_image_refs(
             ));
             continue;
         }
+        if crate::detect_types::is_sensitive(&path) {
+            d.stderr.push(format!(
+                "[graphicle] skipping image {}: sensitive target file",
+                p.display()
+            ));
+            continue;
+        }
         let rel = relative(p, root);
         let ext = p
             .extension()
@@ -366,9 +410,45 @@ pub fn build_image_refs(
             _ => "image/png",
         }
         .to_owned();
-        let mut raw = if read_bytes {
-            match std::fs::read(&path) {
-                Ok(v) => Some(v),
+        let raw = if read_bytes {
+            use std::io::Read;
+            match fsutil::open_local(&path).and_then(|file| {
+                let meta = file.metadata()?;
+                if !meta.is_file() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "not a regular file",
+                    ));
+                }
+                if meta.len() > IMAGE_BYTES as u64 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::FileTooLarge,
+                        format!("{} KB", meta.len() / 1024),
+                    ));
+                }
+                let mut buf = Vec::new();
+                file.take(IMAGE_BYTES as u64 + 1).read_to_end(&mut buf)?;
+                if buf.len() > IMAGE_BYTES {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::FileTooLarge,
+                        format!("{} KB", buf.len() / 1024),
+                    ));
+                }
+                Ok(buf)
+            }) {
+                Ok(v) if valid_image_magic(&v, &media_type) => Some(v),
+                Ok(_) => {
+                    d.stderr.push(format!(
+                        "[graphicle] image {rel} does not match expected {media_type} header; sending it as a reference node without inline pixels."
+                    ));
+                    None
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::FileTooLarge => {
+                    d.stderr.push(format!(
+                        "[graphicle] image {rel} is {e}, over the 5 MB inline-image limit for this backend; sending it as a reference node without inline pixels."
+                    ));
+                    None
+                }
                 Err(e) => {
                     d.stderr
                         .push(format!("[graphicle] could not read image {rel}: {e}"));
@@ -378,10 +458,6 @@ pub fn build_image_refs(
         } else {
             None
         };
-        if let Some(bytes) = raw.as_ref().filter(|b| b.len() > IMAGE_BYTES) {
-            d.stderr.push(format!("[graphicle] image {rel} is {} KB, over the 5 MB inline-image limit for this backend; sending it as a reference node without inline pixels.",bytes.len()/1024));
-            raw = None
-        }
         out.push(ImageRef {
             path,
             rel,
@@ -416,9 +492,11 @@ pub fn image_notes(refs: &[ImageRef], with_paths: bool) -> String {
         ),
     ];
     for (i, r) in refs.iter().enumerate() {
-        let mut s = format!("[image {}] source_file: {}", i + 1, r.rel);
+        let safe_rel = neutralise_sentinels(&escape_xml_attr(&r.rel));
+        let mut s = format!("[image {}] source_file: {safe_rel}", i + 1);
         if with_paths {
-            s.push_str(&format!("  path: {}", r.path.display()))
+            let safe_path = neutralise_sentinels(&escape_xml_attr(&r.path.display().to_string()));
+            s.push_str(&format!("  path: {safe_path}"))
         } else if r.raw.is_none() {
             s.push_str(" (not shown: unreadable or exceeds size limit)")
         }
@@ -694,6 +772,36 @@ mod tests {
                 "[graphicle] WARNING: {} is not valid UTF-8; read it as cp1252. Re-save it as UTF-8 if names in the graph look wrong.",
                 path.display()
             )]
+        );
+    }
+
+    #[test]
+    fn an_ampersand_in_a_path_stays() {
+        let wrapped = super::wrap_excerpt("notes/R&D.md", "body", "body");
+        assert!(wrapped.contains(r#"path="notes/R&D.md""#), "{wrapped}");
+    }
+
+    #[test]
+    fn wrap_excerpt_escapes_xml_attributes_and_image_notes_reflects_tools() {
+        let wrapped = super::wrap_excerpt("a\"b<c>&d\ne", "body", "body");
+        assert!(
+            wrapped.starts_with(r#"<untrusted_source path="a&quot;b&lt;c&gt;&amp;d e" sha256=""#),
+            "{wrapped}"
+        );
+        let refs = vec![super::ImageRef {
+            path: std::path::PathBuf::from("/tmp/img\"x.png"),
+            rel: "img\"<tag>.png".into(),
+            media_type: "image/png".into(),
+            raw: None,
+        }];
+        let notes_no_tools = super::image_notes(&refs, false);
+        assert!(
+            !notes_no_tools.contains("Use the Read tool"),
+            "{notes_no_tools}"
+        );
+        assert!(
+            notes_no_tools.contains("img&quot;&lt;tag&gt;.png"),
+            "{notes_no_tools}"
         );
     }
 }

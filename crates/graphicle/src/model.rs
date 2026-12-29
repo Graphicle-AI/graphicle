@@ -64,6 +64,27 @@ pub struct Profile {
     /// (UTC) reaches this, in US dollars at the configured price.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_cost_per_day: Option<f64>,
+    /// Whether the profile comes from the configuration of whoever runs this
+    /// program ([`Config::owned`]), not from a workspace. Never read from
+    /// input nor written out, so that a workspace cannot claim it.
+    #[serde(skip)]
+    pub(crate) operator: bool,
+}
+impl Profile {
+    /// Whether hosted mode's address rule applies to the profile: in hosted
+    /// mode, to every profile a workspace supplied, unless its host is one
+    /// that the operator lists for model profiles ([`operator_lists`]).
+    pub(crate) fn hosted_rule(&self) -> Result<bool> {
+        Ok(is_hosted() && !self.operator && !operator_lists(&self.base_url)?)
+    }
+    /// The client for a call to the profile's address: under the hosted rule
+    /// one pinned to the addresses just checked, else `default`.
+    fn client(&self, timeout: Duration, default: &reqwest::Client) -> Result<reqwest::Client> {
+        if self.hosted_rule()? {
+            return client_for_hosted(&checked_url_for(&self.base_url, true)?, timeout);
+        }
+        Ok(default.clone())
+    }
 }
 /// Prices in US dollars per million tokens: input, output and, when the
 /// provider discounts them, cached input tokens.
@@ -145,7 +166,8 @@ pub async fn count_input_tokens(
             counted.insert(field.into(), value.clone());
         }
     }
-    let client = client_with_timeout(COUNT_TIMEOUT)?;
+    let default = client_with_timeout(COUNT_TIMEOUT)?;
+    let client = p.client(COUNT_TIMEOUT, &default)?;
     let counted = Value::Object(counted);
     let response = request(&client, p, "responses/input_tokens", credential, &counted)?
         .send()
@@ -324,9 +346,18 @@ impl Config {
                 worker_concurrency: 1,
                 ..Self::default()
             }
-        };
+        }
+        .owned();
         config.validate()?;
         Ok(config)
+    }
+    /// This configuration as that of whoever runs this program: its profiles
+    /// keep the ordinary address rule in hosted mode ([`Profile::hosted_rule`]).
+    pub(crate) fn owned(mut self) -> Self {
+        for profile in self.models.values_mut() {
+            profile.operator = true;
+        }
+        self
     }
     pub fn validate(&self) -> Result<()> {
         for (kind, endpoint) in &self.connector_endpoints {
@@ -472,7 +503,8 @@ impl Config {
             if p.protocol == "local_onnx" {
                 crate::local_inference::validate(p)?;
             } else {
-                let url = provider_url(&p.base_url, p.key_env.is_some())?;
+                let url =
+                    provider_url_for(&p.base_url, p.key_env.is_some(), is_hosted() && !p.operator)?;
                 if p.key_env.is_some() && url.scheme() == "http" && !loopback(&url) {
                     clear_text_key = url.host_str().map(str::to_string);
                 }
@@ -529,11 +561,74 @@ pub fn checked_url(value: &str) -> Result<url::Url> {
     }
     Ok(url)
 }
+pub fn checked_url_for(value: &str, hosted: bool) -> Result<url::Url> {
+    if !hosted {
+        return checked_url(value);
+    }
+    let url = url::Url::parse(value).map_err(|_| Error::bad("Invalid provider URL"))?;
+    let _ = validate_public_url(&url)?;
+    Ok(url)
+}
+pub fn validate_public_url(url: &url::Url) -> Result<Vec<std::net::SocketAddr>> {
+    use std::net::ToSocketAddrs;
+    if url.scheme() != "https" || !bare(url) || url.port() == Some(0) {
+        return Err(Error::bad(
+            "Hosted mode requires an HTTPS URL without credentials, query, or fragment",
+        ));
+    }
+    if loopback(url) {
+        return Err(Error::bad(
+            "Hosted mode blocks loopback and localhost outbound targets",
+        ));
+    }
+    let host = url
+        .host_str()
+        .map(|h| h.trim_matches(['[', ']']).trim_end_matches('.'))
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| Error::bad("Provider URL requires a hostname"))?;
+    let lower = host.to_ascii_lowercase();
+    if lower == "metadata.google.internal"
+        || lower == "metadata.google.com"
+        || lower.ends_with(".local")
+        || lower.ends_with(".internal")
+    {
+        return Err(Error::bad(
+            "Hosted mode blocks internal and metadata hostnames",
+        ));
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        if graphicle::security::ip_is_blocked(ip) {
+            return Err(Error::bad(
+                "Hosted mode blocks private, loopback, link-local, or reserved IP addresses",
+            ));
+        }
+        let port = url.port_or_known_default().unwrap_or(443);
+        return Ok(vec![std::net::SocketAddr::new(ip, port)]);
+    }
+    let port = url.port_or_known_default().unwrap_or(443);
+    let addrs: Vec<std::net::SocketAddr> = (host, port)
+        .to_socket_addrs()
+        .map_err(|_| Error::bad("Could not resolve outbound hostname"))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(Error::bad("Could not resolve outbound hostname"));
+    }
+    for addr in &addrs {
+        if graphicle::security::ip_is_blocked(addr.ip()) {
+            return Err(Error::bad(
+                "Hosted mode blocks hostnames resolving to private or reserved IP addresses",
+            ));
+        }
+    }
+    Ok(addrs)
+}
 /// `localhost` or any loopback address: 127.0.0.0/8, `::1`, and IPv4-mapped
 /// 127.0.0.0/8.
-fn loopback(url: &url::Url) -> bool {
+pub(crate) fn loopback(url: &url::Url) -> bool {
     match url.host() {
-        Some(url::Host::Domain(host)) => host == "localhost",
+        Some(url::Host::Domain(host)) => {
+            host.eq_ignore_ascii_case("localhost") || host.eq_ignore_ascii_case("localhost.")
+        }
         Some(url::Host::Ipv4(address)) => address.is_loopback(),
         Some(url::Host::Ipv6(address)) => {
             address.is_loopback()
@@ -612,12 +707,29 @@ fn http_hosts(variable: &str, value: &str) -> Result<Vec<String>> {
 /// exactly. A profile that sends a credential (`key_env`) uses plain HTTP off
 /// loopback only to a host that [`PROVIDER_HTTP_KEY_HOSTS`] lists.
 pub fn provider_url(value: &str, credential: bool) -> Result<url::Url> {
+    provider_url_for(value, credential, is_hosted())
+}
+/// [`provider_url`] with the mode given: `hosted` applies [`checked_url_for`]'s
+/// hosted rule, except to a host that the operator lists ([`operator_lists`]).
+pub fn provider_url_for(value: &str, credential: bool, hosted: bool) -> Result<url::Url> {
+    if hosted && !operator_lists(value)? {
+        return checked_url_for(value, true);
+    }
     provider_url_with(
         value,
         credential,
         &provider_http_hosts()?,
         &provider_http_key_hosts()?,
     )
+}
+/// Whether [`PROVIDER_HTTP_HOSTS`] or [`PROVIDER_HTTP_KEY_HOSTS`] lists the
+/// host of `value`, matched exactly.
+fn operator_lists(value: &str) -> Result<bool> {
+    let hosts = [provider_http_hosts()?, provider_http_key_hosts()?].concat();
+    Ok(url::Url::parse(value).is_ok_and(|url| {
+        url.host_str()
+            .is_some_and(|host| hosts.iter().any(|listed| listed == host))
+    }))
 }
 pub fn provider_url_with(
     value: &str,
@@ -664,17 +776,125 @@ fn warn_clear_text_key(host: &str) {
 pub fn client() -> Result<reqwest::Client> {
     client_with_timeout(Duration::from_secs(180))
 }
+fn build_client(
+    timeout: Duration,
+    pinned_domain: Option<(&str, &[std::net::SocketAddr])>,
+) -> Result<reqwest::Client> {
+    graphicle::net::client(|mut builder| {
+        builder = builder
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(15))
+            .timeout(timeout);
+        if let Some((host, addrs)) = pinned_domain {
+            builder = builder.resolve_to_addrs(host, addrs);
+        }
+        builder
+    })
+    .map_err(|_| Error::bad("Cannot construct HTTP client"))
+}
 /// An HTTP client for model providers and other services: it trusts the
 /// operating system's certificate authorities as well as the bundled roots
 /// (`graphicle::net::client`), and never follows a redirect.
 pub fn client_with_timeout(timeout: Duration) -> Result<reqwest::Client> {
-    graphicle::net::client(|builder| {
-        builder
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(15))
-            .timeout(timeout)
-    })
-    .map_err(|_| Error::bad("Cannot construct HTTP client"))
+    static DEFAULT_CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    static LONG_CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    if timeout == Duration::from_secs(180) {
+        if let Some(c) = DEFAULT_CLIENT.get() {
+            return Ok(c.clone());
+        }
+        let c = build_client(timeout, None)?;
+        let _ = DEFAULT_CLIENT.set(c.clone());
+        return Ok(c);
+    }
+    if timeout == LONG_TIMEOUT {
+        if let Some(c) = LONG_CLIENT.get() {
+            return Ok(c.clone());
+        }
+        let c = build_client(timeout, None)?;
+        let _ = LONG_CLIENT.set(c.clone());
+        return Ok(c);
+    }
+    build_client(timeout, None)
+}
+/// `1` or `true` in the environment of a separate `graphicle worker` that does
+/// the jobs of a `serve --public-origin` server: addresses that workspaces
+/// supplied then follow the server's hosted rule in the worker too.
+pub const HOSTED_ENV: &str = "GRAPHICLE_HOSTED";
+
+/// Whether [`HOSTED_ENV`] is set. A value that is neither yes nor no is an
+/// error, so that a misspelt one does not leave the rule off unnoticed.
+pub fn hosted_environment() -> Result<bool> {
+    let value = std::env::var_os(HOSTED_ENV).unwrap_or_default();
+    match value.to_string_lossy().to_ascii_lowercase().as_str() {
+        "1" | "true" => Ok(true),
+        "" | "0" | "false" => Ok(false),
+        _ => Err(Error::bad(format!("{HOSTED_ENV} is 1, true, 0 or false"))),
+    }
+}
+
+static HOSTED_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+thread_local! {
+    static HOSTED_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+tokio::task_local! {
+    static HOSTED_TASK_OVERRIDE: bool;
+}
+
+pub fn set_hosted_mode(hosted: bool) {
+    HOSTED_MODE.store(hosted, std::sync::atomic::Ordering::Release);
+}
+
+pub fn with_hosted_mode<R>(hosted: bool, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<bool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            HOSTED_OVERRIDE.with(|cell| cell.set(self.0));
+        }
+    }
+    let prev = HOSTED_OVERRIDE.with(|cell| {
+        let prev = cell.get();
+        cell.set(Some(hosted));
+        prev
+    });
+    let _reset = Reset(prev);
+    f()
+}
+
+pub(crate) async fn scope_hosted_mode<F: std::future::Future>(hosted: bool, f: F) -> F::Output {
+    HOSTED_TASK_OVERRIDE.scope(hosted, f).await
+}
+
+pub(crate) fn hosted_override() -> Option<bool> {
+    HOSTED_OVERRIDE
+        .with(|cell| cell.get())
+        .or_else(|| HOSTED_TASK_OVERRIDE.try_with(|v| *v).ok())
+}
+
+pub fn is_hosted() -> bool {
+    hosted_override().unwrap_or_else(|| HOSTED_MODE.load(std::sync::atomic::Ordering::Acquire))
+}
+
+pub fn client_for_hosted_or_default(
+    url: &str,
+    timeout: Duration,
+    default: &reqwest::Client,
+) -> Result<reqwest::Client> {
+    if is_hosted() {
+        let parsed = checked_url_for(url, true)?;
+        client_for_hosted(&parsed, timeout)
+    } else {
+        Ok(default.clone())
+    }
+}
+
+pub fn client_for_hosted(url: &url::Url, timeout: Duration) -> Result<reqwest::Client> {
+    let addrs = validate_public_url(url)?;
+    if let Some(url::Host::Domain(host)) = url.host() {
+        return build_client(timeout, Some((host, &addrs)));
+    }
+    client_with_timeout(timeout)
 }
 /// `what`, then the causes of `error` (`graphicle::net::causes`) and a hint
 /// when the server's certificate was refused. The URL is left out.
@@ -724,7 +944,10 @@ async fn provider_json(mut response: reqwest::Response, credential: Option<&str>
     let mut body = Vec::new();
     while body.len() < REFUSAL_BODY_BYTES {
         match response.chunk().await {
-            Ok(Some(chunk)) => body.extend_from_slice(&chunk),
+            Ok(Some(chunk)) => {
+                let take = chunk.len().min(REFUSAL_BODY_BYTES - body.len());
+                body.extend_from_slice(&chunk[..take]);
+            }
             _ => break,
         }
     }
@@ -771,12 +994,26 @@ fn provider_reason(body: &[u8], credential: Option<&str>) -> Option<String> {
         Err(_) if !text.trim_start().starts_with('<') => text.into_owned(),
         Err(_) => return None,
     };
+    let cleaned_reason: String = reason
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    const KEY_PREFIXES: [&str; 16] = [
+        "sk-", "sk_", "AIza", "xai-", "gsk_", "ghp_", "gho_", "ghu_", "ghs_", "xoxb-", "xoxp-",
+        "xoxa-", "AKIA", "ASIA", "ATATT", "glpat-",
+    ];
+    let has_key_prefix = |part: &str| -> bool {
+        let stripped = part.trim_matches(|c: char| matches!(c, '"' | '\'' | '(' | ')' | ',' | ';'));
+        KEY_PREFIXES
+            .iter()
+            .any(|prefix| stripped.starts_with(prefix))
+    };
     let mut words = Vec::new();
-    for word in reason.split_whitespace() {
-        let keylike = ["sk-", "sk_", "AIza", "xai-", "gsk_"].iter().any(|prefix| {
-            word.trim_start_matches(['"', '\'', '('])
-                .starts_with(prefix)
-        });
+    for word in cleaned_reason.split_whitespace() {
+        let keylike = has_key_prefix(word)
+            || word
+                .split_once(['=', ':'])
+                .is_some_and(|(_, rhs)| has_key_prefix(rhs));
         words.push(if keylike {
             "[redacted]".to_string()
         } else {
@@ -787,7 +1024,6 @@ fn provider_reason(body: &[u8], credential: Option<&str>) -> Option<String> {
     if let Some(secret) = credential.filter(|secret| secret.len() >= 4) {
         line = line.replace(secret, "[redacted]");
     }
-    line.retain(|c| !c.is_control());
     if line.is_empty() {
         return None;
     }
@@ -894,6 +1130,9 @@ fn request(
     credential: Option<&str>,
     body: &Value,
 ) -> Result<reqwest::RequestBuilder> {
+    if p.hosted_rule()? {
+        let _ = checked_url_for(&p.base_url, true)?;
+    }
     let endpoint = format!(
         "{}/{}",
         p.base_url.trim_end_matches('/'),
@@ -1025,9 +1264,10 @@ pub async fn generate_with_credential(
         ));
     }
     let (suffix, body) = request_body(p, instructions, input, schema, output_limit)?;
+    let client = p.client(Duration::from_secs(180), client)?;
     let start = Instant::now();
     // No hidden HTTP retries: the durable job's attempt and call budget own them.
-    let response = request(client, p, &suffix, credential, &body)?
+    let response = request(&client, p, &suffix, credential, &body)?
         .send()
         .await
         .map_err(|error| {
@@ -1211,7 +1451,8 @@ pub async fn post_json(
     timeout: Duration,
 ) -> Result<Value> {
     let credential = environment_credential(p)?;
-    let client = client_with_timeout(timeout)?;
+    let default = client_with_timeout(timeout)?;
+    let client = p.client(timeout, &default)?;
     let response = request(&client, p, suffix, credential.as_deref(), body)?
         .send()
         .await
@@ -1241,7 +1482,8 @@ async fn complete_with(
             "Inference request exceeds the configured model budget",
         ));
     }
-    let client = client_with_timeout(LONG_TIMEOUT)?;
+    let default = client_with_timeout(LONG_TIMEOUT)?;
+    let client = p.client(LONG_TIMEOUT, &default)?;
     let (suffix, mut body) =
         completion_body(p, system, user, schema, output_limit, prompt_cache_key)?;
     if let Some(input) = input {
@@ -1361,6 +1603,7 @@ async fn stream_reply(
             done.reasoning_tokens = usage["completion_tokens_details"]["reasoning_tokens"].as_u64();
         }
     };
+    let mut total_bytes = 0usize;
     loop {
         let chunk = match response.chunk().await {
             Ok(Some(chunk)) => chunk,
@@ -1372,22 +1615,37 @@ async fn stream_reply(
                 )));
             }
         };
-        if whole.len() < STREAM_BYTES {
+        total_bytes = total_bytes.saturating_add(chunk.len());
+        if total_bytes > STREAM_BYTES {
+            return Err(Error::bad("The provider's reply is too large"));
+        }
+        if events == 0 {
             whole.extend_from_slice(&chunk);
         }
         pending.extend_from_slice(&chunk);
-        while let Some(end) = pending.iter().position(|&b| b == b'\n') {
-            let line: Vec<u8> = pending.drain(..=end).collect();
+        let mut cursor = 0usize;
+        while let Some(rel_end) = pending[cursor..].iter().position(|&b| b == b'\n') {
+            let end = cursor + rel_end;
             handle(
-                &line[..line.len() - 1],
+                &pending[cursor..end],
                 &mut done,
                 &mut finish,
                 &mut refusal,
                 &mut events,
             );
+            cursor = end + 1;
         }
-        if whole.len() >= STREAM_BYTES && events == 0 {
-            return Err(Error::bad("The provider's reply is too large"));
+        if cursor > 0 {
+            if cursor == pending.len() {
+                pending.clear();
+            } else {
+                pending.copy_within(cursor.., 0);
+                pending.truncate(pending.len() - cursor);
+            }
+        }
+        if events > 0 && !whole.is_empty() {
+            whole.clear();
+            whole.shrink_to_fit();
         }
     }
     if !pending.is_empty() {
@@ -1911,8 +2169,9 @@ pub async fn embed_role(
             json!({"model":p.model,"input":unique,"encoding_format":"float"}),
         )
     };
+    let client = p.client(Duration::from_secs(180), client)?;
     let value = provider_json(
-        request(client, p, suffix, credential, &body)?
+        request(&client, p, suffix, credential, &body)?
             .send()
             .await
             .map_err(|error| {
@@ -2451,5 +2710,16 @@ mod tests {
         let config: Config =
             serde_json::from_value(json!({"default_model":"m","models":{"m":local}})).unwrap();
         assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn provider_reason_strips_control_chars_and_broad_keys() {
+        let raw =
+            b"Invalid credentials: sk-abc123\x1b[31m and token=ghp_deadbeef123456\nsecret-val-9999";
+        let msg = super::provider_reason(raw, Some("secret-val-9999")).unwrap();
+        assert!(!msg.contains("sk-abc123"), "{msg}");
+        assert!(!msg.contains("ghp_deadbeef"), "{msg}");
+        assert!(!msg.contains("secret-val-9999"), "{msg}");
+        assert!(!msg.chars().any(char::is_control), "{msg}");
     }
 }

@@ -134,12 +134,52 @@ pub fn verify(
     )
 }
 fn remember(store: &Store, feed: &str, value: &Value) -> Result<()> {
+    let canonical_feed = url::Url::parse(feed)
+        .ok()
+        .map(|parsed| parsed.as_str().to_string());
+    let canonical = canonical_feed.as_deref().unwrap_or(feed);
     store.transaction(|db| {
-        db.execute_batch("CREATE TABLE IF NOT EXISTS am_release_seen(feed_key TEXT PRIMARY KEY,sequence INTEGER NOT NULL,manifest_sha256 TEXT NOT NULL)")?;
-        let key=digest(&json!([feed,value["publisher_key_id"]]));let sequence=value["sequence"].as_i64().ok_or_else(||Error::bad("Invalid release sequence"))?;
-        if let Some(old)=one(db,"SELECT sequence,manifest_sha256 FROM am_release_seen WHERE feed_key=?",[&key])?
-            && (old["sequence"].as_i64().unwrap()>sequence || (old["sequence"]==sequence && old["manifest_sha256"]!=value["manifest_sha256"])){return Err(Error::conflict("Release feed moved backwards or reused its sequence with different content"));}
-        db.execute("INSERT INTO am_release_seen VALUES(?,?,?) ON CONFLICT(feed_key) DO UPDATE SET sequence=excluded.sequence,manifest_sha256=excluded.manifest_sha256",params![key,sequence,s(value,"manifest_sha256")])?;Ok(())
+        db.execute_batch("CREATE TABLE IF NOT EXISTS am_release_seen(feed_key TEXT PRIMARY KEY,sequence BIGINT NOT NULL,manifest_sha256 TEXT NOT NULL)")?;
+        if db.engine() == crate::db::Engine::Postgres {
+            let needs_widen = one(
+                db,
+                "SELECT data_type FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='am_release_seen' AND column_name='sequence'",
+                [],
+            )?
+            .is_some_and(|row| crate::store::s(&row, "data_type").eq_ignore_ascii_case("integer"));
+            if needs_widen {
+                db.execute_batch("ALTER TABLE am_release_seen ALTER COLUMN sequence TYPE BIGINT")?;
+            }
+        }
+        let key = digest(&json!([canonical, value["publisher_key_id"]]));
+        let sequence = value["sequence"]
+            .as_i64()
+            .ok_or_else(|| Error::bad("Invalid release sequence"))?;
+        let mut keys = vec![key.clone()];
+        if canonical != feed {
+            keys.push(digest(&json!([feed, value["publisher_key_id"]])));
+        }
+        for check_key in keys {
+            if let Some(old) = one(
+                db,
+                "SELECT sequence,manifest_sha256 FROM am_release_seen WHERE feed_key=?",
+                [&check_key],
+            )? {
+                let prev_seq = old["sequence"].as_i64().unwrap_or(i64::MAX);
+                if prev_seq > sequence
+                    || (prev_seq == sequence && old["manifest_sha256"] != value["manifest_sha256"])
+                {
+                    return Err(Error::conflict(
+                        "Release feed moved backwards or reused its sequence with different content",
+                    ));
+                }
+            }
+        }
+        db.execute(
+            "INSERT INTO am_release_seen VALUES(?,?,?) ON CONFLICT(feed_key) DO UPDATE SET sequence=excluded.sequence,manifest_sha256=excluded.manifest_sha256",
+            params![key, sequence, s(value, "manifest_sha256")],
+        )?;
+        Ok(())
     })
 }
 pub async fn check(
@@ -152,6 +192,7 @@ pub async fn check(
     if url.scheme() != "https" && !cfg!(test) {
         return Err(Error::bad("Release feeds require HTTPS"));
     }
+    let canonical = url.as_str().to_string();
     let response = client
         .get(url)
         .send()
@@ -166,7 +207,7 @@ pub async fn check(
         env!("CARGO_PKG_VERSION"),
         chrono::Utc::now().timestamp(),
     )?;
-    remember(store, feed, &value)?;
+    remember(store, &canonical, &value)?;
     Ok(value)
 }
 pub async fn download(
@@ -199,7 +240,9 @@ pub async fn download(
             response.status().as_u16()
         )));
     }
-    let expected = value["artifact"]["bytes"].as_u64().unwrap();
+    let expected = value["artifact"]["bytes"]
+        .as_u64()
+        .ok_or_else(|| Error::bad("Invalid installer byte length"))?;
     let mut bytes = 0u64;
     let mut sha = Sha256::new();
     while let Some(chunk) = response

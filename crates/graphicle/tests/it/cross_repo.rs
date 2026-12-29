@@ -905,3 +905,548 @@ fn linking_projects_that_export_nothing_stores_no_link_state() {
         assert_eq!(count, 0, "{table} must stay empty: {linked}");
     }
 }
+
+/// Phase 1 of `link_workspace_store` runs inside `store.read` (no write lock),
+/// so a concurrent writer commits immediately without waiting or failing with
+/// "database is locked". A subsequent unchanged pass takes zero write locks.
+#[test]
+fn link_workspace_store_releases_write_lock_during_phase_one_and_no_op_takes_zero_write_locks() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    };
+
+    let f = Fixture::new();
+    let c = s(
+        &f.store
+            .register(
+                &f.workspace,
+                &f.key,
+                &json!({"project_key": "capp", "name": "Application C"}),
+            )
+            .unwrap(),
+        "id",
+    )
+    .to_string();
+    let c_files = vec![
+        (
+            "pyproject.toml",
+            "[project]\nname = \"capp\"\nversion = \"0.1.0\"\ndependencies = [\"alib>=1.0\"]\n",
+        ),
+        ("capp/__init__.py", ""),
+        (
+            "capp/main.py",
+            "from alib.core import process\n\ndef main(items):\n    return process(items)\n",
+        ),
+    ];
+    f.commit(&f.a, &a_files(A_CORE_V1), A_SHA1);
+    f.commit(&f.b, &b_files(), B_SHA1);
+    f.commit(&c, &c_files, "ccc1110000000000000000000000000000000000");
+
+    // Project all three repositories without running any `link` job yet.
+    for repo_id in [&f.a, &f.b, &c] {
+        while let Some(job) = f.store.lease_job_of_kind(repo_id, "project").unwrap() {
+            let res = jobs::run_projection(&f.store, &job);
+            f.store.finish_job(&job, res).unwrap();
+        }
+    }
+
+    let principal_hash = graphicle_memory::text::sha256(f.key.as_bytes());
+    let (in_phase1_tx, in_phase1_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let read_calls = Arc::new(AtomicUsize::new(0));
+    let write_calls = Arc::new(AtomicUsize::new(0));
+    let write_calls_worker = write_calls.clone();
+    let store_worker = f.store.clone();
+    let ws_worker = f.workspace.clone();
+    let hash_worker = principal_hash.clone();
+
+    let handle = std::thread::spawn(move || {
+        graphicle_runtime::import_links::link_with_probe(
+            &store_worker,
+            &ws_worker,
+            &hash_worker,
+            &move |_db| {
+                write_calls_worker.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+            &move |db| {
+                if read_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    // Anchor the read snapshot, then prove a concurrent writer
+                    // commits immediately while Phase 1 holds that snapshot.
+                    let _: i64 =
+                        db.query_row("SELECT count(*) FROM gf_episodes", [], |r| r.get(0))?;
+                    in_phase1_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                }
+                Ok(())
+            },
+        )
+    });
+
+    in_phase1_rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("import_links::link reached Phase 1");
+
+    // Concurrent write while Phase 1 is active: must succeed immediately
+    // without triggering a busy timeout or deadlock on SQLite or PostgreSQL.
+    let concurrent = f
+        .store
+        .register(
+            &f.workspace,
+            &f.key,
+            &json!({"project_key": "concurrent-writer", "name": "Concurrent Writer"}),
+        )
+        .expect("concurrent writer must not be blocked by Phase 1 of import_links::link");
+    assert!(!s(&concurrent, "id").is_empty());
+
+    release_tx.send(()).unwrap();
+    let summary = handle
+        .join()
+        .unwrap()
+        .expect("import_links::link succeeded");
+    // Unprojected `concurrent-writer` did not move the linkable snapshot, so
+    // the pass committed all edges cleanly without needing a requeue.
+    assert!(
+        summary["edges"].as_u64().unwrap_or(0) >= 3,
+        "expected cross edges persisted: {summary}"
+    );
+    assert!(
+        write_calls.load(Ordering::SeqCst) >= 3,
+        "expected surface + package + per-importer commits"
+    );
+
+    // Second pass with nothing changed must execute ONLY read snapshots
+    // and zero Phase 2 write transactions (`noop_calls == 0`).
+    let noop_calls = Arc::new(AtomicUsize::new(0));
+    let noop_counter = noop_calls.clone();
+    let again = graphicle_runtime::import_links::link(
+        &f.store,
+        &f.workspace,
+        &principal_hash,
+        &move |_db| {
+            noop_counter.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        noop_calls.load(Ordering::SeqCst),
+        0,
+        "no-op incremental link pass should take zero write transactions: {again}"
+    );
+    assert!(again["relinked"].as_array().unwrap().is_empty(), "{again}");
+    assert_eq!(again["reused"].as_array().unwrap().len(), 3, "{again}");
+}
+
+/// When another writer advances a linkable repository's episode between
+/// Phase 1 (`store.read`) and Phase 2 (`store.transaction`),
+/// `import_links::link` detects the snapshot change, queues a follow-up
+/// `link` job, and reports `"changed_during_run"` + `"followed_by"`.
+#[test]
+fn link_workspace_store_requeues_when_workspace_moves_between_phases() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    };
+
+    let f = Fixture::new();
+    f.commit(&f.a, &a_files(A_CORE_V1), A_SHA1);
+    f.commit(&f.b, &b_files(), B_SHA1);
+    for repo_id in [&f.a, &f.b] {
+        while let Some(job) = f.store.lease_job_of_kind(repo_id, "project").unwrap() {
+            let res = jobs::run_projection(&f.store, &job);
+            f.store.finish_job(&job, res).unwrap();
+        }
+    }
+    // Clear any initial queued `link` jobs so we observe the requeued one cleanly.
+    while let Some(job) = f.store.lease_job_of_kind(&f.a, "link").unwrap() {
+        f.store
+            .finish_job(&job, Ok(json!({"cleared": true})))
+            .unwrap();
+    }
+    while let Some(job) = f.store.lease_job_of_kind(&f.b, "link").unwrap() {
+        f.store
+            .finish_job(&job, Ok(json!({"cleared": true})))
+            .unwrap();
+    }
+
+    let principal_hash = graphicle_memory::text::sha256(f.key.as_bytes());
+    let (in_resolve_tx, in_resolve_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let read_calls = Arc::new(AtomicUsize::new(0));
+    let store_worker = f.store.clone();
+    let ws_worker = f.workspace.clone();
+    let hash_worker = principal_hash.clone();
+
+    let handle = std::thread::spawn(move || {
+        graphicle_runtime::import_links::link_with_probe(
+            &store_worker,
+            &ws_worker,
+            &hash_worker,
+            &|_| Ok(()),
+            &move |db| {
+                // Call 0 is `view()`; call 1 is `resolve()` after surfaces are
+                // stored and right before `persist()` commits cross edges.
+                if read_calls.fetch_add(1, Ordering::SeqCst) == 1 {
+                    let _: i64 =
+                        db.query_row("SELECT count(*) FROM gf_episodes", [], |r| r.get(0))?;
+                    in_resolve_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                }
+                Ok(())
+            },
+        )
+    });
+
+    in_resolve_rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .unwrap();
+
+    // Advance A to a new projected episode while `resolve()` holds the older snapshot.
+    f.commit(&f.a, &a_files(A_CORE_V2), A_SHA2);
+    while let Some(job) = f.store.lease_job_of_kind(&f.a, "project").unwrap() {
+        let res = jobs::run_projection(&f.store, &job);
+        f.store.finish_job(&job, res).unwrap();
+    }
+    // Clear the link job queued by projection so the follow-up check proves
+    // `import_links::link` itself requeues when the snapshot moved.
+    while let Some(job) = f.store.lease_job_of_kind(&f.a, "link").unwrap() {
+        f.store
+            .finish_job(&job, Ok(json!({"cleared": true})))
+            .unwrap();
+    }
+
+    release_tx.send(()).unwrap();
+    let summary = handle.join().unwrap().unwrap();
+    assert!(
+        !summary["changed_during_run"]
+            .as_array()
+            .unwrap_or(&Vec::new())
+            .is_empty(),
+        "{summary}"
+    );
+    assert!(summary["followed_by"].is_string(), "{summary}");
+
+    // Follow-up `link` job must be queued and produce links against A_CORE_V2.
+    let ran = f.drain_jobs();
+    let link_runs: Vec<&Value> = ran
+        .iter()
+        .filter(|(kind, _)| kind == "link")
+        .map(|(_, v)| v)
+        .collect();
+    assert_eq!(link_runs.len(), 1, "{ran:?}");
+    assert!(
+        link_runs[0]["unresolved"].as_u64().unwrap_or(0) >= 1,
+        "A_CORE_V2 dropped helper, so unresolved import must be recorded: {}",
+        link_runs[0]
+    );
+}
+
+/// Batched `sync_prepare` / `sync_upload` / `sync_commit` handles duplicate
+/// content across multiple paths, unchanged files, updates, removals, and
+/// batched chunk dependency/staleness tracking cleanly.
+#[test]
+fn sync_batched_handles_duplicate_content_updates_removals_and_invalidation() {
+    let f = Fixture::new();
+    let shared = "def same():\n    return 42\n";
+    f.commit(
+        &f.a,
+        &[
+            ("dup1.py", shared),
+            ("dup2.py", shared),
+            ("keep.py", "def keep():\n    return 1\n"),
+            ("drop.py", "def drop_me():\n    return 0\n"),
+        ],
+        A_SHA1,
+    );
+    {
+        let db = f.store.connect().unwrap();
+        let head_count: i64 = db
+            .query_row(
+                "SELECT count(*) FROM repo_heads WHERE repository_id=?",
+                [&f.a],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(head_count, 4);
+        let chunk_deps: i64 = db
+            .query_row(
+                "SELECT count(*) FROM gf_dependencies WHERE workspace=? AND dependent_kind='chunk' AND source_kind='file'",
+                [&f.workspace],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(chunk_deps, 4);
+    }
+
+    // Update dup1.py, remove drop.py, keep dup2.py and keep.py unchanged.
+    f.commit(
+        &f.a,
+        &[
+            ("dup1.py", "def same():\n    return 99\n"),
+            ("dup2.py", shared),
+            ("keep.py", "def keep():\n    return 1\n"),
+        ],
+        A_SHA2,
+    );
+    let db = f.store.connect().unwrap();
+    let head_count: i64 = db
+        .query_row(
+            "SELECT count(*) FROM repo_heads WHERE repository_id=?",
+            [&f.a],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(head_count, 3);
+    // Chunk dependencies and stale markers for removed `drop.py` are
+    // removed (0.1.29), while rebuilt `dup1.py` chunk had its stale marker cleared.
+    let drop_deps: i64 = db
+        .query_row(
+            "SELECT count(*) FROM gf_dependencies WHERE workspace=? AND dependent_kind='chunk' AND dependent_id LIKE ?",
+            graphicle_runtime::db::params![&f.workspace, format!("{}:drop.py:%", f.a)],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let drop_stale: i64 = db
+        .query_row(
+            "SELECT count(*) FROM gf_stale WHERE workspace=? AND kind='chunk' AND id LIKE ?",
+            graphicle_runtime::db::params![&f.workspace, format!("{}:drop.py:%", f.a)],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let dup1_stale: i64 = db
+        .query_row(
+            "SELECT count(*) FROM gf_stale WHERE workspace=? AND kind='chunk' AND id LIKE ?",
+            graphicle_runtime::db::params![&f.workspace, format!("{}:dup1.py:%", f.a)],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(drop_deps, 0);
+    assert_eq!(drop_stale, 0);
+    assert_eq!(dup1_stale, 0);
+}
+
+/// `graphicle sync --no-link` and `GRAPHICLE_NO_LINK_DRAIN=1` build each
+/// project's code graph while leaving the workspace-wide `link` job queued for
+/// a dedicated worker (`graphicle worker --once`).
+#[test]
+fn sync_no_link_flag_and_env_leave_link_job_queued_for_worker() {
+    use std::process::{Command, Stdio};
+
+    let dir = TempDir::new().unwrap();
+    let home = dir.path().join("home");
+    let data = dir.path().join("data");
+    let repo_a = dir.path().join("alib");
+    let repo_b = dir.path().join("bapp");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(repo_a.join("alib")).unwrap();
+    std::fs::create_dir_all(repo_b.join("bapp")).unwrap();
+    for (rel, body) in a_files(A_CORE_V1) {
+        std::fs::write(repo_a.join(rel), body).unwrap();
+    }
+    for (rel, body) in b_files() {
+        std::fs::write(repo_b.join(rel), body).unwrap();
+    }
+
+    let run = |cwd: &std::path::Path, args: &[&str], env_extra: &[(&str, &str)]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_graphicle"));
+        crate::child_env::home(&mut cmd, &home);
+        cmd.current_dir(cwd)
+            .env("GRAPHICLE_NO_UPDATE_NOTIFIER", "1")
+            .env_remove("GRAPHICLE_READ_ONLY")
+            .env_remove("GRAPHICLE_NO_LINK_DRAIN")
+            .env_remove("GRAPHICLE_NO_WORKER")
+            .arg("--data-dir")
+            .arg(&data)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        for (k, v) in env_extra {
+            cmd.env(k, v);
+        }
+        let out = crate::fork_guard::spawn(&mut cmd)
+            .unwrap()
+            .wait_with_output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "graphicle {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+
+    // 1. CLI `--no-link` builds the code graph but leaves `link` queued.
+    let out_a: Value =
+        serde_json::from_str(&run(&repo_a, &["sync", ".", "--no-link", "--json"], &[])).unwrap();
+    assert_eq!(out_a["graph"]["status"], "built", "{out_a}");
+
+    // 2. Env `GRAPHICLE_NO_LINK_DRAIN=1` also leaves `link` queued without the flag.
+    let out_b: Value = serde_json::from_str(&run(
+        &repo_b,
+        &["sync", ".", "--json"],
+        &[("GRAPHICLE_NO_LINK_DRAIN", "1")],
+    ))
+    .unwrap();
+    assert_eq!(out_b["graph"]["status"], "built", "{out_b}");
+
+    let store = Store::open(&data).unwrap();
+    {
+        let db = store.connect().unwrap();
+        let queued_links: i64 = db
+            .query_row(
+                "SELECT count(*) FROM am_jobs WHERE kind='link' AND state='queued'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            queued_links >= 1,
+            "sync --no-link / GRAPHICLE_NO_LINK_DRAIN=1 must leave link job queued"
+        );
+        let live_edges: i64 = db
+            .query_row(
+                "SELECT count(*) FROM gf_cross_edges WHERE valid_to_episode IS NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(live_edges, 0, "no cross edges should be linked yet");
+    }
+
+    // 3. Dedicated worker drains the queued `link` job and populates cross edges.
+    let worker_out: Value =
+        serde_json::from_str(&run(&repo_b, &["worker", "--once"], &[])).unwrap();
+    assert_eq!(worker_out["processed"], true, "{worker_out}");
+    let db = store.connect().unwrap();
+    let live_edges: i64 = db
+        .query_row(
+            "SELECT count(*) FROM gf_cross_edges WHERE valid_to_episode IS NULL",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        live_edges >= 2,
+        "worker --once should persist cross edges after draining queued link job"
+    );
+}
+
+/// `graphicle serve --no-worker` and `GRAPHICLE_NO_WORKER=1` serve HTTP
+/// requests without spawning background worker loops (leaving queued jobs
+/// untouched for a dedicated worker).
+#[test]
+fn serve_no_worker_flag_and_env_do_not_drain_queued_jobs() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpStream;
+    use std::process::{Command, Stdio};
+
+    let dir = TempDir::new().unwrap();
+    let home = dir.path().join("home");
+    let data = dir.path().join("data");
+    let repo_a = dir.path().join("alib");
+    let repo_b = dir.path().join("bapp");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(repo_a.join("alib")).unwrap();
+    std::fs::create_dir_all(repo_b.join("bapp")).unwrap();
+    for (rel, body) in a_files(A_CORE_V1) {
+        std::fs::write(repo_a.join(rel), body).unwrap();
+    }
+    for (rel, body) in b_files() {
+        std::fs::write(repo_b.join(rel), body).unwrap();
+    }
+
+    for repo_dir in [&repo_a, &repo_b] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_graphicle"));
+        crate::child_env::home(&mut cmd, &home);
+        cmd.current_dir(repo_dir)
+            .env("GRAPHICLE_NO_UPDATE_NOTIFIER", "1")
+            .env_remove("GRAPHICLE_READ_ONLY")
+            .arg("--data-dir")
+            .arg(&data)
+            .args(["sync", ".", "--no-link", "--json"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let out = crate::fork_guard::spawn(&mut cmd)
+            .unwrap()
+            .wait_with_output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    for (args, env_extra) in [
+        (vec!["serve", "--port", "0", "--no-worker"], vec![]),
+        (
+            vec!["serve", "--port", "0"],
+            vec![("GRAPHICLE_NO_WORKER", "1")],
+        ),
+    ] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_graphicle"));
+        crate::child_env::home(&mut cmd, &home);
+        cmd.current_dir(&repo_a)
+            .env("GRAPHICLE_NO_UPDATE_NOTIFIER", "1")
+            .env_remove("GRAPHICLE_READ_ONLY")
+            .env_remove("GRAPHICLE_NO_WORKER")
+            .arg("--data-dir")
+            .arg(&data)
+            .args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        for (k, v) in env_extra {
+            cmd.env(k, v);
+        }
+        let mut child = crate::fork_guard::spawn(&mut cmd).unwrap();
+        let mut stderr = BufReader::new(child.stderr.take().unwrap());
+        let mut line = String::new();
+        let mut ready_addr = None;
+        while stderr.read_line(&mut line).unwrap() > 0 {
+            if let Some(rest) = line.trim().strip_prefix("Graphicle is ready at http://") {
+                ready_addr = Some(rest.to_string());
+                break;
+            }
+            line.clear();
+        }
+        let addr = ready_addr.expect("serve printed ready URL");
+        // Confirm HTTP server is live and answers /health.
+        let mut stream = TcpStream::connect(&addr).unwrap();
+        stream
+            .write_all(
+                format!("GET /health HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n")
+                    .as_bytes(),
+            )
+            .unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        assert!(
+            response.starts_with("HTTP/1.1 200"),
+            "unexpected /health response: {response}"
+        );
+        // Give any mistakenly spawned worker loop a chance to run a tick, then
+        // verify the queued link job stayed queued.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let _ = child.kill();
+        let _ = child.wait();
+
+        let store = Store::open(&data).unwrap();
+        let db = store.connect().unwrap();
+        let queued: i64 = db
+            .query_row(
+                "SELECT count(*) FROM am_jobs WHERE kind='link' AND state='queued'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(queued >= 1, "serve {:?} must not drain queued jobs", args);
+    }
+}

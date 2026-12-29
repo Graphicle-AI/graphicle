@@ -61,12 +61,6 @@ fn ok(command: Command) -> String {
 
 #[test]
 fn read_only_setup_connect_and_disconnect_are_refused_and_change_nothing() {
-    if graphicle_runtime::db::postgres_configured() {
-        eprintln!(
-            "skipped: read-only mode opens SQLite data folders; GRAPHICLE_DATABASE_URL is set"
-        );
-        return;
-    }
     let dir = TempDir::new().unwrap();
     let home = dir.path().join("home");
     let code = dir.path().join("code");

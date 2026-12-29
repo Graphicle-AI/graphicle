@@ -134,9 +134,30 @@ impl GlobalStore {
     }
     pub fn save_graph(&self, graph: &Graph) -> Result<()> {
         fs::create_dir_all(&self.directory).map_err(crate::Error::from)?;
+        let node_link = graph.to_node_link("links");
+        let compact = paths::compact_json_text(&node_link).map_err(crate::Error::from)?;
+        if self.graph_byte_limit > 0 && compact.len() as u64 > self.graph_byte_limit {
+            return Err(crate::Error::LimitExceeded {
+                resource: "global graph",
+                limit: self.graph_byte_limit as usize,
+            });
+        }
         // One line, like graph.json (0.9.86, #3413).
-        paths::write_json_atomic_compact(&self.graph_path, &graph.to_node_link("links"), true)
-            .map_err(crate::Error::from)
+        paths::write_output_text(&self.graph_path, &compact).map_err(crate::Error::from)
+    }
+    fn acquire_lock(&self) -> Result<fs::File> {
+        fs::create_dir_all(&self.directory).map_err(crate::Error::from)?;
+        let lock_path = self.directory.join(".global.lock");
+        let mut opts = fs::OpenOptions::new();
+        opts.read(true).write(true).create(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(nix::libc::O_NOFOLLOW).mode(0o600);
+        }
+        let file = opts.open(&lock_path).map_err(crate::Error::from)?;
+        file.lock().map_err(crate::Error::from)?;
+        Ok(file)
     }
     pub fn add(&mut self, source: &Path, tag: &str) -> Result<Value> {
         crate::stored_paths::check_graph_file(source)?;
@@ -147,6 +168,7 @@ impl GlobalStore {
             )
             .into());
         }
+        let _lock = self.acquire_lock()?;
         let mut manifest = self.load_manifest();
         let hash = file_hash(source)?;
         let repos = manifest
@@ -229,6 +251,13 @@ impl GlobalStore {
             }
         }
         let added = prefixed.nodes.len() - remap.len();
+        const MAX_GLOBAL_NODES: usize = 500_000;
+        if graph.nodes.len() > MAX_GLOBAL_NODES {
+            return Err(crate::Error::LimitExceeded {
+                resource: "global graph nodes",
+                limit: MAX_GLOBAL_NODES,
+            });
+        }
         let linked = cross_repo_calls::link_cross_repo_member_calls(&mut graph)?;
         self.save_graph(&graph)?;
         let now = self.now();
@@ -247,6 +276,7 @@ impl GlobalStore {
         )
     }
     pub fn remove(&mut self, tag: &str) -> Result<usize> {
+        let _lock = self.acquire_lock()?;
         let mut manifest = self.load_manifest();
         let repos = manifest
             .get_mut("repos")
@@ -311,12 +341,14 @@ fn truthy(v: Option<&Value>) -> bool {
     }
 }
 fn read_json(path: &Path) -> Result<Value> {
-    serde_json::from_str(&fs::read_to_string(path).map_err(crate::Error::from)?)
-        .map_err(crate::Error::from)
+    let bytes = fsutil::read_local_bounded(path, security::max_graph_file_bytes())
+        .map_err(crate::Error::from)?;
+    serde_json::from_slice(&bytes).map_err(crate::Error::from)
 }
 fn load_graph(path: &Path, limit: u64) -> Result<Graph> {
     security::check_graph_file_size_cap_with(path, limit)?;
-    let mut data = read_json(path)?;
+    let bytes = fsutil::read_local_bounded(path, limit).map_err(crate::Error::from)?;
+    let mut data: Value = serde_json::from_slice(&bytes).map_err(crate::Error::from)?;
     if data.get("links").is_none() && data.get("edges").is_some() {
         data["links"] = data["edges"].take();
     }
@@ -328,7 +360,8 @@ fn load_graph(path: &Path, limit: u64) -> Result<Graph> {
 /// [`load_graph`] keeping each link's stored direction as `_src`/`_tgt`.
 fn load_graph_with_arcs(path: &Path, limit: u64) -> Result<Graph> {
     security::check_graph_file_size_cap_with(path, limit)?;
-    let mut data = read_json(path)?;
+    let bytes = fsutil::read_local_bounded(path, limit).map_err(crate::Error::from)?;
+    let mut data: Value = serde_json::from_slice(&bytes).map_err(crate::Error::from)?;
     let home = crate::stored_paths::Home::of(path.parent().unwrap_or(Path::new("")));
     crate::stored_paths::drop_remote_sources(&mut data, &home);
     if data.get("links").is_none() && data.get("edges").is_some() {
@@ -338,7 +371,10 @@ fn load_graph_with_arcs(path: &Path, limit: u64) -> Result<Graph> {
     Graph::from_node_link_owned_with_arcs(data, "links")
 }
 pub fn file_hash(path: &Path) -> Result<String> {
-    let mut file = fs::File::open(path).map_err(crate::Error::from)?;
+    let mut file = fsutil::open_local(path).map_err(crate::Error::from)?;
+    if !file.metadata().map_err(crate::Error::from)?.is_file() {
+        return Err("expected regular file for graph hash".into());
+    }
     let mut hash = sha2::Sha256::new();
     let mut buffer = [0; 64 * 1024];
     loop {

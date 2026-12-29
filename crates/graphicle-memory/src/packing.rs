@@ -6,17 +6,93 @@ use serde_json::{Value, json};
 fn chars(s: &str) -> usize {
     s.chars().count()
 }
-fn fits(s: &str, tokens: usize, characters: usize) -> bool {
-    chars(s) <= characters && text::count(s) <= tokens
-}
-fn append_if_fits(output: &mut String, addition: &str, tokens: usize, characters: usize) -> bool {
-    let length = output.len();
-    output.push_str(addition);
-    if fits(output, tokens, characters) {
-        true
+fn append_within(
+    rendered: &mut String,
+    rendered_tokens: &mut usize,
+    rendered_chars: &mut usize,
+    payload: &str,
+    tokens: usize,
+    characters: usize,
+) -> Option<(usize, usize)> {
+    let payload_chars = chars(payload);
+    if *rendered_chars + payload_chars > characters {
+        return None;
+    }
+    let payload_tokens = text::count(payload);
+    let next_tokens = *rendered_tokens + payload_tokens;
+    if next_tokens <= tokens {
+        rendered.push_str(payload);
+        *rendered_tokens = next_tokens;
+        *rendered_chars += payload_chars;
+        return Some((payload_tokens, payload_chars));
+    }
+    let length = rendered.len();
+    rendered.push_str(payload);
+    let exact = text::count(rendered);
+    if exact <= tokens {
+        *rendered_tokens = exact;
+        *rendered_chars += payload_chars;
+        Some((payload_tokens, payload_chars))
     } else {
-        output.truncate(length);
-        false
+        rendered.truncate(length);
+        None
+    }
+}
+/// Token counts of slices `&text[a..b]` inside one text, reusing `cl100k_base`
+/// piece-boundary split points (same rules as `text::PrefixCounts`).
+struct SegmentCounts<'a> {
+    text: &'a str,
+    starts: Vec<usize>,
+    anchors: Vec<usize>,
+    totals: Vec<usize>,
+}
+
+impl<'a> SegmentCounts<'a> {
+    const SEGMENT: usize = 64;
+
+    fn new(text: &'a str) -> Self {
+        let (starts, anchors) = text::split_points(text, Self::SEGMENT);
+        Self {
+            text,
+            starts,
+            anchors,
+            totals: vec![0],
+        }
+    }
+
+    fn total(&mut self, index: usize) -> usize {
+        while self.totals.len() <= index {
+            let i = self.totals.len();
+            let segment = &self.text[self.starts[i - 1]..self.starts[i]];
+            self.totals.push(self.totals[i - 1] + text::count(segment));
+        }
+        self.totals[index]
+    }
+
+    fn count(&mut self, a: usize, b: usize) -> usize {
+        if a >= b {
+            return 0;
+        }
+        let first = self.starts.partition_point(|&s| s < a);
+        let mut last = self.starts.partition_point(|&s| s <= b) - 1;
+        if self.starts[last] < b && self.anchors[last] >= b {
+            last -= 1;
+        }
+        if first >= last {
+            return text::count(&self.text[a..b]);
+        }
+        let left = if a < self.starts[first] {
+            text::count(&self.text[a..self.starts[first]])
+        } else {
+            0
+        };
+        let mid = self.total(last) - self.total(first);
+        let right = if self.starts[last] < b {
+            text::count(&self.text[self.starts[last]..b])
+        } else {
+            0
+        };
+        left + mid + right
     }
 }
 fn field<'a>(value: &'a Value, name: &str) -> &'a str {
@@ -87,9 +163,19 @@ fn focus_span(
     if *top <= 0.0 {
         return None;
     }
-    let fit = |a: usize, b: usize| fits(&body[a..b], tokens, characters);
-    let (first, last) = (paragraphs[best].0, paragraphs[best].1);
-    if !fit(first, last) {
+    let mut char_ends = Vec::with_capacity(paragraphs.len() + 1);
+    char_ends.push(0usize);
+    for &(a, b) in &paragraphs {
+        char_ends.push(char_ends.last().unwrap() + chars(&body[a..b]));
+    }
+    let mut seg_counts = SegmentCounts::new(body);
+    let mut fit = |lo_idx: usize, hi_idx: usize| -> bool {
+        let para_chars = char_ends[hi_idx + 1] - char_ends[lo_idx];
+        para_chars <= characters
+            && seg_counts.count(paragraphs[lo_idx].0, paragraphs[hi_idx].1) <= tokens
+    };
+    if !fit(best, best) {
+        let (first, last) = (paragraphs[best].0, paragraphs[best].1);
         let quote = text::prefix(&body[first..last], tokens, characters);
         return (!quote.trim().is_empty()).then(|| (first, first + quote.len()));
     }
@@ -105,33 +191,94 @@ fn focus_span(
                 .any(|(term, _, rare)| *rare && words[i].contains(*term))
     };
     loop {
-        let left = (lo > 0 && admit(lo - 1))
-            .then(|| (score[lo - 1], paragraphs[lo - 1].0, paragraphs[hi].1));
-        let right = (hi + 1 < paragraphs.len() && admit(hi + 1))
-            .then(|| (score[hi + 1], paragraphs[lo].0, paragraphs[hi + 1].1));
-        let order = match (left, right) {
-            (Some(l), Some(r)) if l.0 >= r.0 => [Some((true, l)), Some((false, r))],
-            (Some(l), Some(r)) => [Some((false, r)), Some((true, l))],
-            (Some(l), None) => [Some((true, l)), None],
-            (None, Some(r)) => [Some((false, r)), None],
-            (None, None) => break,
-        };
-        let grown = order
-            .into_iter()
-            .flatten()
-            .find(|(_, (_, a, b))| fit(*a, *b));
-        match grown {
-            Some((true, _)) => lo -= 1,
-            Some((false, _)) => hi += 1,
-            None => break,
+        let left_ok = lo > 0 && admit(lo - 1);
+        let right_ok = hi + 1 < paragraphs.len() && admit(hi + 1);
+        if !left_ok && !right_ok {
+            break;
+        }
+        let go_left = left_ok && (!right_ok || score[lo - 1] >= score[hi + 1]);
+        if go_left {
+            let threshold = if right_ok {
+                score[hi + 1]
+            } else {
+                f64::NEG_INFINITY
+            };
+            let mut k = lo - 1;
+            while k > 0 && admit(k - 1) && score[k - 1] >= threshold {
+                k -= 1;
+            }
+            if k < lo - 1 {
+                if fit(k, hi) {
+                    lo = k;
+                    continue;
+                }
+                let (mut low, mut high) = (k + 1, lo);
+                while low < high {
+                    let mid = low + (high - low) / 2;
+                    if fit(mid, hi) {
+                        high = mid;
+                    } else {
+                        low = mid + 1;
+                    }
+                }
+                if low < lo {
+                    lo = low;
+                    continue;
+                }
+            } else if fit(lo - 1, hi) {
+                lo -= 1;
+                continue;
+            }
+            if right_ok && fit(lo, hi + 1) {
+                hi += 1;
+            } else {
+                break;
+            }
+        } else {
+            let threshold = if left_ok {
+                score[lo - 1]
+            } else {
+                f64::NEG_INFINITY
+            };
+            let mut k = hi + 1;
+            while k + 1 < paragraphs.len() && admit(k + 1) && score[k + 1] > threshold {
+                k += 1;
+            }
+            if k > hi + 1 {
+                if fit(lo, k) {
+                    hi = k;
+                    continue;
+                }
+                let (mut low, mut high) = (hi, k - 1);
+                while low < high {
+                    let mid = low + (high - low).div_ceil(2);
+                    if fit(lo, mid) {
+                        low = mid;
+                    } else {
+                        high = mid - 1;
+                    }
+                }
+                if low > hi {
+                    hi = low;
+                    continue;
+                }
+            } else if fit(lo, hi + 1) {
+                hi += 1;
+                continue;
+            }
+            if left_ok && fit(lo - 1, hi) {
+                lo -= 1;
+            } else {
+                break;
+            }
         }
     }
     // The following paragraph first: an answer follows its question.
     for _ in 0..focus.context.unwrap_or(0) {
-        if hi + 1 < paragraphs.len() && fit(paragraphs[lo].0, paragraphs[hi + 1].1) {
+        if hi + 1 < paragraphs.len() && fit(lo, hi + 1) {
             hi += 1;
         }
-        if lo > 0 && fit(paragraphs[lo - 1].0, paragraphs[hi].1) {
+        if lo > 0 && fit(lo - 1, hi) {
             lo -= 1;
         }
     }
@@ -487,6 +634,8 @@ pub fn pack(request: &Value) -> Result<Value> {
     if header_tokens + 100 > max_tokens || header_chars + 350 > max_chars {
         return Err("Context header exceeds budget".into());
     }
+    let mut rendered_tokens = header_tokens;
+    let mut rendered_chars = header_chars;
     let fraction = if memories.is_empty() { 1.0 } else { 0.8 };
     let mut source_tokens = ((max_tokens - header_tokens - 100) as f64 * fraction) as usize;
     let mut source_chars = ((max_chars - header_chars - 350) as f64 * fraction) as usize;
@@ -600,10 +749,10 @@ pub fn pack(request: &Value) -> Result<Value> {
             .count()
             .clamp(1, 3);
         let mut allowed_tokens = max_tokens
-            .saturating_sub(text::count(&rendered) + 100)
+            .saturating_sub(rendered_tokens + 100)
             .min(source_tokens / slots);
         let mut allowed_chars = max_chars
-            .saturating_sub(chars(&rendered) + 350)
+            .saturating_sub(rendered_chars + 350)
             .min(source_chars / slots);
         let within = capped
             .as_mut()
@@ -765,17 +914,19 @@ pub fn pack(request: &Value) -> Result<Value> {
             payload.push_str(&format!(
                 "Already in context: bytes {quote_start}–{quote_end} were quoted to you earlier and are not repeated.\n"
             ));
-            if !append_if_fits(
+            let Some((used_tokens, used_chars)) = append_within(
                 &mut rendered,
+                &mut rendered_tokens,
+                &mut rendered_chars,
                 &payload,
                 max_tokens.saturating_sub(100),
                 max_chars.saturating_sub(350),
-            ) {
+            ) else {
                 omitted_sources += 1;
                 continue;
-            }
-            source_tokens = source_tokens.saturating_sub(text::count(&payload));
-            source_chars = source_chars.saturating_sub(chars(&payload));
+            };
+            source_tokens = source_tokens.saturating_sub(used_tokens);
+            source_chars = source_chars.saturating_sub(used_chars);
             let mut held = json!({"id":source.get("id"),"sha256":source.get("sha256"),
                 "path":source.get("path"),"line":line,"byte_start":quote_start,"byte_end":quote_end});
             // In a packet over several projects, the reference names its own.
@@ -813,25 +964,32 @@ pub fn pack(request: &Value) -> Result<Value> {
         let over = within
             .as_ref()
             .is_some_and(|capped| !capped.takes(&payload));
-        if over
-            || !append_if_fits(
-                &mut rendered,
-                &payload,
-                max_tokens.saturating_sub(100),
-                max_chars.saturating_sub(350),
-            )
-        {
+        if over {
             omitted_sources += 1;
             if let Some(capped) = within {
                 capped.omitted += 1;
             }
             continue;
         }
+        let Some((used_tokens, used_chars)) = append_within(
+            &mut rendered,
+            &mut rendered_tokens,
+            &mut rendered_chars,
+            &payload,
+            max_tokens.saturating_sub(100),
+            max_chars.saturating_sub(350),
+        ) else {
+            omitted_sources += 1;
+            if let Some(capped) = within {
+                capped.omitted += 1;
+            }
+            continue;
+        };
         if let Some(capped) = within {
             capped.add(&payload);
         }
-        source_tokens = source_tokens.saturating_sub(text::count(&payload));
-        source_chars = source_chars.saturating_sub(chars(&payload));
+        source_tokens = source_tokens.saturating_sub(used_tokens);
+        source_chars = source_chars.saturating_sub(used_chars);
         reference.insert(
             "reason".into(),
             json!(
@@ -885,12 +1043,14 @@ pub fn pack(request: &Value) -> Result<Value> {
                 }
                 candidate.push_str(&item.payload);
             }
-            if fits(
-                &candidate,
-                max_tokens.saturating_sub(100),
-                max_chars.saturating_sub(350),
-            ) {
+            let candidate_chars = chars(&candidate);
+            let candidate_tokens = text::count(&candidate);
+            if candidate_chars <= max_chars.saturating_sub(350)
+                && candidate_tokens <= max_tokens.saturating_sub(100)
+            {
                 rendered = candidate;
+                rendered_chars = candidate_chars;
+                rendered_tokens = candidate_tokens;
                 gap_markers = count;
                 order_applied = "chronological";
                 let mut by_rank = std::mem::take(&mut sources)
@@ -934,12 +1094,14 @@ pub fn pack(request: &Value) -> Result<Value> {
             for &index in &order {
                 candidate.push_str(&placed[index].payload);
             }
-            if fits(
-                &candidate,
-                max_tokens.saturating_sub(100),
-                max_chars.saturating_sub(350),
-            ) {
+            let candidate_chars = chars(&candidate);
+            let candidate_tokens = text::count(&candidate);
+            if candidate_chars <= max_chars.saturating_sub(350)
+                && candidate_tokens <= max_tokens.saturating_sub(100)
+            {
                 rendered = candidate;
+                rendered_chars = candidate_chars;
+                rendered_tokens = candidate_tokens;
                 let mut by_rank = std::mem::take(&mut sources)
                     .into_iter()
                     .map(Some)
@@ -974,10 +1136,10 @@ pub fn pack(request: &Value) -> Result<Value> {
             project_line(value, compact)
         );
         let allowed_tokens = max_tokens
-            .saturating_sub(text::count(&rendered) + 100 + text::count(&intro) + 15)
+            .saturating_sub(rendered_tokens + 100 + text::count(&intro) + 15)
             .min(650);
         let allowed_chars = max_chars
-            .saturating_sub(chars(&rendered) + 350 + chars(&intro) + 60)
+            .saturating_sub(rendered_chars + 350 + chars(&intro) + 60)
             .min(2600);
         let part = text::prefix(body, allowed_tokens, allowed_chars);
         // A truncated procedure may omit a necessary precondition or check.
@@ -989,12 +1151,16 @@ pub fn pack(request: &Value) -> Result<Value> {
         if part != body {
             payload.push_str("[Excerpt; read the full memory before reuse.]\n");
         }
-        if !append_if_fits(
+        if append_within(
             &mut rendered,
+            &mut rendered_tokens,
+            &mut rendered_chars,
             &payload,
             max_tokens.saturating_sub(100),
             max_chars.saturating_sub(350),
-        ) {
+        )
+        .is_none()
+        {
             omitted_memories += 1;
             continue;
         }
@@ -1014,6 +1180,8 @@ pub fn pack(request: &Value) -> Result<Value> {
         .collect();
     let listed = next.append(
         &mut rendered,
+        &mut rendered_tokens,
+        &mut rendered_chars,
         &quoted,
         max_tokens.saturating_sub(100),
         max_chars.saturating_sub(350),
@@ -1024,7 +1192,9 @@ pub fn pack(request: &Value) -> Result<Value> {
         .and_then(Value::as_u64)
         .unwrap_or(0);
     rendered.push_str(&format!("\nBudget: {max_tokens} cl100k_base reference tokens / {max_chars} characters. Withheld outdated memories: {stale}. Omitted: {omitted_sources} source excerpts, {omitted_memories} memories. Evidence completeness is not guaranteed.\n"));
-    if !fits(&rendered, max_tokens, max_chars) {
+    let final_chars = chars(&rendered);
+    let final_tokens = text::count(&rendered);
+    if final_chars > max_chars || final_tokens > max_tokens {
         return Err("Final context exceeds budget; no packet accepted".into());
     }
     let needs: Vec<String> =
@@ -1035,7 +1205,7 @@ pub fn pack(request: &Value) -> Result<Value> {
     }
     let unresolved = crate::retrieval::unresolved_needs(&needs, &delivered);
     let result = json!({"repository_id":repo.get("id"),"snapshot":repo.get("snapshot"),"question":request.get("question"),
-        "markdown":rendered,"characters":chars(&rendered),"max_chars":max_chars,"tokens":text::count(&rendered),"max_tokens":max_tokens,
+        "markdown":rendered,"characters":final_chars,"max_chars":max_chars,"tokens":final_tokens,"max_tokens":max_tokens,
         "compact_citations":compact,
         "tokenizer":"cl100k_base (reference; agent tokenization may differ)","sources":sources,"memories":included_memories,"withheld_stale":stale,
         "omitted":{"sources":omitted_sources,"memories":omitted_memories},"coverage":coverage,"semantic":request.get("semantic"),
@@ -1184,6 +1354,8 @@ impl NextFiles {
     fn append(
         &self,
         rendered: &mut String,
+        rendered_tokens: &mut usize,
+        rendered_chars: &mut usize,
         quoted: &std::collections::BTreeSet<&str>,
         tokens: usize,
         characters: usize,
@@ -1193,7 +1365,7 @@ impl NextFiles {
             return listed;
         }
         let mut seen = std::collections::BTreeSet::new();
-        let mut block = String::new();
+        let mut first = true;
         for path in &self.paths {
             if listed.len() >= self.limit {
                 break;
@@ -1201,20 +1373,63 @@ impl NextFiles {
             if quoted.contains(path.as_str()) || !seen.insert(path.as_str()) {
                 continue;
             }
-            let heading = if block.is_empty() {
-                NEXT_FILES_HEADING
-            } else {
-                ""
-            };
+            let heading = if first { NEXT_FILES_HEADING } else { "" };
             let line = format!("{heading}{}", Self::line(path));
-            let candidate = format!("{rendered}{block}{line}");
-            if !fits(&candidate, tokens, characters) {
+            if append_within(
+                rendered,
+                rendered_tokens,
+                rendered_chars,
+                &line,
+                tokens,
+                characters,
+            )
+            .is_none()
+            {
                 break;
             }
-            block.push_str(&line);
+            first = false;
             listed.push(path.clone());
         }
-        rendered.push_str(&block);
         listed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every slice's count is the tokenizer's own: a split inside a long
+    /// word, before a tab or inside indentation would change it.
+    #[test]
+    fn slice_counts_equal_direct_counts() {
+        let texts = [
+            "The retry limit is five; see the parser and its tests.\n".repeat(6),
+            "supercalifragilisticexpialidocious".repeat(8),
+            "0123456789".repeat(30),
+            format!("{}\n{}return total;\n", "a = b;".repeat(12), " ".repeat(90)),
+            "value\t\tother\tname\n\t\tindented = 1;\n".repeat(8),
+            "línea única\n  über alles\n\u{a0}\u{3000}x é\n".repeat(8),
+            "設定は起動時に一度だけ読み込まれます。".repeat(8),
+            "----====____!!!!\r\n\r\n   \n".repeat(10),
+        ];
+        for text in &texts {
+            let ends: Vec<usize> = text
+                .char_indices()
+                .map(|(i, _)| i)
+                .chain([text.len()])
+                .collect();
+            let mut counts = SegmentCounts::new(text);
+            for &a in ends.iter().step_by(5) {
+                for &b in ends.iter().step_by(3).chain([&text.len()]) {
+                    if a <= b {
+                        assert_eq!(
+                            counts.count(a, b),
+                            text::count(&text[a..b]),
+                            "{a}..{b} of {text:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

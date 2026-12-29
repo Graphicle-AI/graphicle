@@ -519,6 +519,148 @@ pub fn atomic_replace_with(
 /// new file and what it named is left alone. The installers keep
 /// [`atomic_replace_with`], which writes through a link at the name (a
 /// settings file kept in a dotfiles folder).
+fn is_os_root_symlink_prefix(cur: &Path, full: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        if (cur == Path::new("/var") || cur == Path::new("/tmp") || cur == Path::new("/etc"))
+            && cur != full
+        {
+            return true;
+        }
+    }
+    #[cfg(unix)]
+    {
+        let tmp = std::env::temp_dir();
+        if cur != full && tmp.starts_with(cur) && cur != tmp.as_path() {
+            return true;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (cur, full);
+    }
+    false
+}
+
+fn walk_real_dir(dir: &Path, create: bool) -> io::Result<()> {
+    if dir.as_os_str().is_empty() || dir == Path::new(".") {
+        return Ok(());
+    }
+    let comps: Vec<_> = dir.components().collect();
+    let mut cur = PathBuf::new();
+    for (idx, comp) in comps.iter().enumerate() {
+        match comp {
+            std::path::Component::Prefix(_)
+            | std::path::Component::RootDir
+            | std::path::Component::CurDir
+            | std::path::Component::ParentDir => {
+                cur.push(comp.as_os_str());
+            }
+            std::path::Component::Normal(part) => {
+                cur.push(part);
+                if is_os_root_symlink_prefix(&cur, dir) {
+                    continue;
+                }
+                match fs::symlink_metadata(&cur) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() || !meta.is_dir() {
+                            return Err(io::Error::new(
+                                io::ErrorKind::PermissionDenied,
+                                format!("{} is a symbolic link or not a directory", cur.display()),
+                            ));
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                        if comps[idx + 1..]
+                            .iter()
+                            .any(|c| matches!(c, std::path::Component::ParentDir))
+                        {
+                            return Err(io::Error::new(
+                                io::ErrorKind::PermissionDenied,
+                                format!(
+                                    "refusing parent traversal past missing directory {}",
+                                    cur.display()
+                                ),
+                            ));
+                        }
+                        if !create {
+                            return Ok(());
+                        }
+                        match fs::create_dir(&cur) {
+                            Ok(()) => {}
+                            Err(ce) if ce.kind() == io::ErrorKind::AlreadyExists => {
+                                let meta = fs::symlink_metadata(&cur)?;
+                                if meta.file_type().is_symlink() || !meta.is_dir() {
+                                    return Err(io::Error::new(
+                                        io::ErrorKind::PermissionDenied,
+                                        format!(
+                                            "{} is a symbolic link or not a directory",
+                                            cur.display()
+                                        ),
+                                    ));
+                                }
+                            }
+                            Err(ce) => return Err(ce),
+                        }
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn reject_parent_past_missing(dir: &Path) -> io::Result<()> {
+    if dir.as_os_str().is_empty() || dir == Path::new(".") {
+        return Ok(());
+    }
+    let comps: Vec<_> = dir.components().collect();
+    let mut cur = PathBuf::new();
+    for (idx, comp) in comps.iter().enumerate() {
+        match comp {
+            std::path::Component::Prefix(_)
+            | std::path::Component::RootDir
+            | std::path::Component::CurDir
+            | std::path::Component::ParentDir => cur.push(comp.as_os_str()),
+            std::path::Component::Normal(part) => {
+                cur.push(part);
+                if matches!(fs::symlink_metadata(&cur), Err(e) if e.kind() == io::ErrorKind::NotFound)
+                {
+                    if comps[idx + 1..]
+                        .iter()
+                        .any(|c| matches!(c, std::path::Component::ParentDir))
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            format!(
+                                "refusing parent traversal past missing directory {}",
+                                cur.display()
+                            ),
+                        ));
+                    }
+                    return Ok(());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[doc(hidden)]
+pub fn ensure_real_dir(dir: &Path) -> io::Result<()> {
+    if !fsutil::may_look_at(dir) {
+        return Err(fsutil::refused());
+    }
+    let _ = fsutil::resolve_missing(dir)?;
+    walk_real_dir(dir, true)
+}
+
+#[doc(hidden)]
+pub fn verify_real_parent_chain(dir: &Path) -> io::Result<()> {
+    walk_real_dir(dir, false)
+}
+
 pub fn atomic_replace_output_with(
     path: &Path,
     write: impl FnOnce(&mut fs::File) -> io::Result<()>,
@@ -534,6 +676,10 @@ pub fn atomic_replace_output_with(
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
+    if !fsutil::may_look_at(folder) {
+        return Err(fsutil::refused());
+    }
+    reject_parent_past_missing(folder)?;
     let real = fsutil::resolve_missing(folder)?.join(name);
     commit_atomic(&real, true, write, ops)
 }
@@ -1030,6 +1176,13 @@ mod tests {
             fs::read_to_string(elsewhere.join("GRAPH_REPORT.md")).unwrap(),
             "kept\n"
         );
+        // `verify_real_parent_chain` refuses symlinked parents and `missing/..` traversal,
+        // and `write_output_text` refuses `missing/..` traversal past a missing segment.
+        assert!(super::verify_real_parent_chain(&linked_out).is_err());
+        let missing_traversal = dir.path().join("missing/../linked-out");
+        assert!(super::verify_real_parent_chain(&missing_traversal).is_err());
+        assert!(write_output_text(&missing_traversal.join("pwned.txt"), "pwn\n").is_err());
+        assert!(!elsewhere.join("pwned.txt").exists());
         // No temporary file is left beside the outputs.
         let leftovers = fs::read_dir(&out)
             .unwrap()

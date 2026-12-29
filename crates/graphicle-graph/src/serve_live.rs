@@ -371,9 +371,12 @@ pub fn patch_with(
                     .as_str()
                     .is_some_and(|s| forms.iter().any(|f| f == s))
         });
-        // A path that is now a link to another machine counts as removed and
-        // is not followed (GHSA-g6c9-j4vm-mwq4).
-        if !crate::fsutil::link_points_remote(path)
+        // A path that is now a link to another machine, or is a sensitive
+        // file, counts as removed and is not extracted
+        // (GHSA-g6c9-j4vm-mwq4). A link on this computer is read, as in a
+        // build.
+        if crate::fsutil::may_follow(path)
+            && !crate::detect_types::is_sensitive(path)
             && path.is_file()
             && extract::get_extractor(path).is_some()
             && !semantic
@@ -847,9 +850,15 @@ impl LiveGraph {
             let mut batch = BTreeSet::new();
             let mut first_seen = None;
             if let Ok(first) = rx.recv_timeout(Duration::from_millis(100)) {
-                first_seen = Some(Instant::now());
+                let started = Instant::now();
+                first_seen = Some(started);
                 batch.insert(first);
-                while let Ok(next) = rx.recv_timeout(DEBOUNCE) {
+                const MAX_DEBOUNCE_WINDOW: Duration = Duration::from_millis(250);
+                const MAX_DEBOUNCE_EVENTS: usize = 4096;
+                while started.elapsed() < MAX_DEBOUNCE_WINDOW && batch.len() < MAX_DEBOUNCE_EVENTS {
+                    let Ok(next) = rx.recv_timeout(DEBOUNCE) else {
+                        break;
+                    };
                     batch.insert(next);
                 }
             }
@@ -873,6 +882,7 @@ impl LiveGraph {
             }
             if let Some(batch) = self.take_batch(true) {
                 let live = self.clone();
+                let batch_backup = batch.clone();
                 // The rebuild extracts: the parse stack.
                 let settled = crate::par::spawn_parse_thread("graphicle-live-rebuild", move || {
                     let started = Instant::now();
@@ -888,6 +898,13 @@ impl LiveGraph {
                     }
                 });
                 if let Err(e) = settled {
+                    {
+                        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+                        pending.running = false;
+                        pending.exact.extend(batch_backup);
+                        pending.failures = pending.failures.saturating_add(1);
+                        pending.retry_at = Some(Instant::now() + retry_delay(pending.failures));
+                    }
                     eprintln!("Live rebuild failed: {e}");
                     self.fail(e);
                 }
@@ -995,6 +1012,29 @@ mod tests {
         let g = Graph::new(false, false);
         let changed = BTreeSet::from([remote(&file)]);
         assert!(patch(&g, &root, &root, &changed).unwrap().is_none());
+    }
+
+    /// A source that is a link on this computer stays in the graph when it
+    /// changes.
+    #[test]
+    fn a_changed_source_that_is_a_local_link_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::fsutil::resolve_missing(dir.path()).unwrap();
+        std::fs::create_dir(root.join("real")).unwrap();
+        std::fs::write(root.join("real/a.py"), "def f():\n    return 1\n").unwrap();
+        let link = root.join("a.py");
+        std::os::unix::fs::symlink(root.join("real/a.py"), &link).unwrap();
+        let g = Graph::new(false, false);
+        let patched = patch(&g, &root, &root, &BTreeSet::from([link]))
+            .unwrap()
+            .unwrap();
+        let labels: Vec<_> = patched
+            .graph
+            .nodes
+            .iter()
+            .map(|n| &n.attributes["label"])
+            .collect();
+        assert!(labels.iter().any(|l| *l == "f()"), "{labels:?}");
     }
 
     /// 0.1.21 (O9): a changed path below a link to another machine counts

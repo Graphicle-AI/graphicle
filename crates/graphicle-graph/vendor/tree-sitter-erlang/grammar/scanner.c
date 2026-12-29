@@ -70,15 +70,43 @@ static inline bool is_whitespace(TSLexer* lexer) {
       (lexer->lookahead >= 0x80 && lexer->lookahead <= 0xA0));
 }
 
+#define ERLANG_EOF_MEMO_CAP 16
+#define ERLANG_EOF_FAIL_BUDGET 8
+
+typedef struct {
+  uint32_t eof_memo[ERLANG_EOF_MEMO_CAP];
+  unsigned eof_memo_len;
+  unsigned eof_fail_count;
+} ErlangScanner;
+
+static bool erlang_memo_contains(const ErlangScanner* state, uint32_t delimiter_count) {
+  for (unsigned i = 0; i < state->eof_memo_len; i++) {
+    if (state->eof_memo[i] == delimiter_count) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static void erlang_memo_record(ErlangScanner* state, uint32_t delimiter_count) {
+  if (state == NULL) {
+    return;
+  }
+  state->eof_fail_count++;
+  if (state->eof_memo_len < ERLANG_EOF_MEMO_CAP && !erlang_memo_contains(state, delimiter_count)) {
+    state->eof_memo[state->eof_memo_len++] = delimiter_count;
+  }
+}
+
 bool tree_sitter_erlang_external_scanner_scan(
-    void* unused_payload,
+    void* payload,
     TSLexer* lexer,
     const bool* valid_symbols) {
-  (void)unused_payload;
+  ErlangScanner* state = (ErlangScanner*)payload;
 
   if (valid_symbols[TQ_STRING] || valid_symbols[TQ_SIGIL_STRING]) {
     /* Skip any leading whitespace */
-    while (is_whitespace(lexer)) {
+    while (is_whitespace(lexer) && !lexer->eof(lexer)) {
       skip(lexer);
     }
     bool is_sigil_string = false;
@@ -103,7 +131,7 @@ bool tree_sitter_erlang_external_scanner_scan(
     }
 
     /* TODO: break into functions */
-    uint16_t delimiter_count = 0;
+    uint32_t delimiter_count = 0;
     if (lexer->lookahead == '"') {
       advance(lexer);
       if (lexer->lookahead == '"') {
@@ -113,12 +141,15 @@ bool tree_sitter_erlang_external_scanner_scan(
 
           /* We may have seen the start of a tq string, look for the rest */
           delimiter_count = 3;
-          while (lexer->lookahead == '"') {
+          while (lexer->lookahead == '"' && !lexer->eof(lexer)) {
+            if (delimiter_count == UINT32_MAX) {
+              return false;
+            }
             delimiter_count++;
             advance(lexer);
           }
           /* skip whitespace to end of line */
-          while (lexer->lookahead != '\n' && is_whitespace(lexer)) {
+          while (lexer->lookahead != '\n' && is_whitespace(lexer) && !lexer->eof(lexer)) {
             advance(lexer);
           }
 
@@ -128,18 +159,23 @@ bool tree_sitter_erlang_external_scanner_scan(
             return false;
           }
 
+          if (state != NULL && (state->eof_fail_count >= ERLANG_EOF_FAIL_BUDGET ||
+                                erlang_memo_contains(state, delimiter_count))) {
+            return false;
+          }
+
           for (;;) {
             /* Look for end marker, skipping chars in the meantime */
             /* newline, whitespace, same number of '"' at end */
             if (lexer->lookahead == '\n') {
               advance(lexer);
               /* skip whitespace to first '"' */
-              while (lexer->lookahead != '\n' && is_whitespace(lexer)) {
+              while (lexer->lookahead != '\n' && is_whitespace(lexer) && !lexer->eof(lexer)) {
                 advance(lexer);
               }
 
               /* match same number of final '"' */
-              uint16_t check = delimiter_count;
+              uint32_t check = delimiter_count;
               while (check > 0) {
                 if (lexer->lookahead != '"') {
                   break;
@@ -148,7 +184,11 @@ bool tree_sitter_erlang_external_scanner_scan(
                 }
                 check--;
               }
-              if (check <= 0) {
+              if (check == 0) {
+                if (state != NULL) {
+                  state->eof_memo_len = 0;
+                  state->eof_fail_count = 0;
+                }
                 lexer->mark_end(lexer);
                 if (is_sigil_string) {
                   lexer->result_symbol = TQ_SIGIL_STRING;
@@ -159,6 +199,7 @@ bool tree_sitter_erlang_external_scanner_scan(
               }
             } else {
               if (lexer->eof(lexer)) {
+                erlang_memo_record(state, delimiter_count);
                 return false;
               } else {
                 advance(lexer);
@@ -182,18 +223,18 @@ unsigned tree_sitter_erlang_external_scanner_serialize(
 }
 
 void tree_sitter_erlang_external_scanner_deserialize(
-    void* unused_payload,
+    void* payload,
     const char* unused_buffer,
-    unsigned unused_length) {
-  (void)unused_payload;
+    unsigned length) {
+  (void)payload;
   (void)unused_buffer;
-  (void)unused_length;
+  (void)length;
 }
 
 void* tree_sitter_erlang_external_scanner_create() {
-  return 0;
+  return calloc(1, sizeof(ErlangScanner));
 }
 
-void tree_sitter_erlang_external_scanner_destroy(void* unused_payload) {
-  (void)unused_payload;
+void tree_sitter_erlang_external_scanner_destroy(void* payload) {
+  free(payload);
 }

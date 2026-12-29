@@ -69,13 +69,13 @@ const NON_TYPE_WORDS: &[&str] = &[
 fn trim(text: &str) -> &str {
     text.trim_matches(|c: char| c.is_whitespace() || matches!(c, '\x1c'..='\x1f'))
 }
-fn fancy(pattern: &str) -> fancy_regex::Regex {
+fn linear(pattern: &str) -> regex::Regex {
     let mut word = String::from("[");
     for (a, b) in WORD_RANGES {
         word.push_str(&format!(r"\u{{{a:x}}}-\u{{{b:x}}}"));
     }
     word.push(']');
-    fancy_regex::Regex::new(
+    regex::Regex::new(
         &pattern
             .replace(r"\w", &word)
             .replace(r"\s", fsutil::PY_WHITESPACE),
@@ -85,14 +85,14 @@ fn fancy(pattern: &str) -> fancy_regex::Regex {
 struct Patterns {
     block_comment: regex::Regex,
     line_comment: regex::Regex,
-    class: fancy_regex::Regex,
-    extends: fancy_regex::Regex,
-    implements: fancy_regex::Regex,
-    type_param: fancy_regex::Regex,
-    remove_function: fancy_regex::Regex,
-    remove_task: fancy_regex::Regex,
-    function: fancy_regex::Regex,
-    task: fancy_regex::Regex,
+    class: regex::Regex,
+    extends: regex::Regex,
+    implements: regex::Regex,
+    type_param: regex::Regex,
+    remove_function: regex::Regex,
+    remove_task: regex::Regex,
+    function: regex::Regex,
+    task: regex::Regex,
     field: regex::Regex,
     param: regex::Regex,
     head: regex::Regex,
@@ -104,21 +104,19 @@ static P: LazyLock<Patterns> = LazyLock::new(|| {
     Patterns {
         block_comment: regex::Regex::new(r"(?s)/\*.*?\*/").unwrap(),
         line_comment: regex::Regex::new(r"//[^\n]*").unwrap(),
-        class: fancy(
-            r"(?s)(?<!\w)(?:(interface)\s+)?class\s+(\w+)([^;{]*)\s*;(.*?)(?<!\w)endclass(?!\w)",
-        ),
-        extends: fancy(r"(?<!\w)extends\s+(\w+)"),
-        implements: fancy(r"(?<!\w)implements\s+([^;{]+)"),
-        type_param: fancy(r"(?<!\w)type\s+(\w+)"),
-        remove_function: fancy(r"(?s)(?<!\w)function(?!\w).*?(?<!\w)endfunction(?!\w)"),
+        class: linear(r"(?s)\b(?:(interface)\s+)?class\s+(\w+)([^;{]*)\s*;(.*?)\bendclass\b"),
+        extends: linear(r"\bextends\s+(\w+)"),
+        implements: linear(r"\bimplements\s+([^;{]+)"),
+        type_param: linear(r"\btype\s+(\w+)"),
+        remove_function: linear(r"(?s)\bfunction\b.*?\bendfunction\b"),
         // A class method declared `task`: no return type, otherwise the
         // header of a function (Graphify 0.9.97).
-        remove_task: fancy(r"(?s)(?<!\w)task(?!\w).*?(?<!\w)endtask(?!\w)"),
-        task: fancy(&format!(r"(?m)(?<!\w)task\s+(\w+)\s*\(({inner})\)\s*;")),
-        function: fancy(&format!(
+        remove_task: linear(r"(?s)\btask\b.*?\bendtask\b"),
+        task: linear(&format!(r"(?m)\btask\s+(\w+)\s*\(({inner})\)\s*;")),
+        function: linear(&format!(
             // The return type is optional: a `new` constructor has none
             // (Graphify 0.9.98).
-            r"(?m)(?<!\w)function\s+(?:([A-Za-z_]\w*(?:\s*#\s*{parens})?)\s+)?(\w+)\s*\(({inner})\)\s*;"
+            r"(?m)\bfunction\s+(?:([A-Za-z_]\w*(?:\s*#\s*{parens})?)\s+)?(\w+)\s*\(({inner})\)\s*;"
         )),
         field: regex_compat::compile(
             r"(?m)^\s*(?:(?:rand|randc|local|protected|static|const|automatic|var)\s+)*([A-Za-z_]\w*(?:\s*#\s*\([^;]+?\))?)\s+\w+\s*;",
@@ -364,26 +362,39 @@ impl Extractor<'_> {
             .filter_map(|n| Some((n["label"].as_str()?.into(), n["id"].as_str()?.into())))
             .collect();
         let text = strip_comments(raw);
+        let mut raw_char_lines = Vec::new();
+        raw_char_lines.push(1usize);
+        let mut cur_line = 1usize;
+        for ch in raw.chars() {
+            if ch == '\n' {
+                cur_line += 1;
+            }
+            raw_char_lines.push(cur_line);
+        }
+        let mut text_cursor = 0usize;
+        let mut text_char_offset = 0usize;
         for capture in P.class.captures_iter(&text) {
-            let capture = capture.map_err(crate::Error::from)?;
             let name = &capture[2];
             let header = &capture[3];
             let body = &capture[4];
-            // The upstream line helper indexes the original text using a
-            // character offset in comment-stripped text. Preserve that contract.
-            let offset = text[..capture.get(0).unwrap().start()].chars().count();
-            let line = raw.chars().take(offset).filter(|c| *c == '\n').count() + 1;
+            let start_byte = capture.get(0).unwrap().start();
+            text_char_offset += text[text_cursor..start_byte].chars().count();
+            text_cursor = start_byte;
+            let line = raw_char_lines
+                .get(text_char_offset)
+                .copied()
+                .unwrap_or(cur_line);
             let mut skip = HashSet::new();
             for c in P.type_param.captures_iter(header) {
-                skip.insert(c.map_err(crate::Error::from)?[1].to_string());
+                skip.insert(c[1].to_string());
             }
             let id = make_id([self.stem.as_str(), name]);
             self.augmented_node(&id, name, line);
             self.edge(&self.file.clone(), &id, "defines", line, None);
-            if let Some(ext) = P.extends.captures(header).map_err(crate::Error::from)? {
+            if let Some(ext) = P.extends.captures(header) {
                 self.typed_edge(&id, &ext[1], "inherits", line, None);
             }
-            if let Some(imp) = P.implements.captures(header).map_err(crate::Error::from)? {
+            if let Some(imp) = P.implements.captures(header) {
                 for interface in split_type_list(&imp[1]) {
                     self.typed_edge(
                         &id,
@@ -397,7 +408,6 @@ impl Extractor<'_> {
             let mut fields = String::new();
             let mut start = 0;
             for m in P.remove_function.find_iter(body) {
-                let m = m.map_err(crate::Error::from)?;
                 fields.push_str(&body[start..m.start()]);
                 fields.push_str(&"\n".repeat(m.as_str().bytes().filter(|b| *b == b'\n').count()));
                 start = m.end();
@@ -408,7 +418,6 @@ impl Extractor<'_> {
             let without_functions = std::mem::take(&mut fields);
             let mut start = 0;
             for m in P.remove_task.find_iter(&without_functions) {
-                let m = m.map_err(crate::Error::from)?;
                 fields.push_str(&without_functions[start..m.start()]);
                 fields.push_str(&"\n".repeat(m.as_str().bytes().filter(|b| *b == b'\n').count()));
                 start = m.end();
@@ -435,7 +444,6 @@ impl Extractor<'_> {
                 }
             }
             for fm in P.function.captures_iter(body) {
-                let fm = fm.map_err(crate::Error::from)?;
                 let name = &fm[2];
                 let function_line = line
                     + body[..fm.get(0).unwrap().start()]
@@ -483,7 +491,6 @@ impl Extractor<'_> {
                 }
             }
             for tm in P.task.captures_iter(body) {
-                let tm = tm.map_err(crate::Error::from)?;
                 let name = &tm[1];
                 let task_line = line
                     + body[..tm.get(0).unwrap().start()]

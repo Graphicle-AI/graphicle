@@ -128,24 +128,27 @@ fn learning_sources_on_another_machine_are_stale() {
     let p = Project::new();
     let graph = p.graph("b.py");
     let file = p.elsewhere.join("a.py");
-    let entry = |source: String| {
+    let in_repo = p.root.join("b.py");
+    let entry_for = |source: String, hashed: &Path| {
         p.write(
             crate::reflect::LEARNING_SIDECAR_NAME,
             &json!({"version":1,"nodes":{"a":{"status":"preferred","source_file":source,
-                "code_fingerprint":crate::reflect::content_hash(&file)}}}),
+                "code_fingerprint":crate::reflect::content_hash(hashed)}}}),
         );
         crate::reflect::load_learning_overlay(&graph).unwrap()["a"]["stale"].clone()
     };
-    assert_eq!(entry(text(&file)), false);
-    assert_eq!(entry(remote(&file)), true);
+    assert_eq!(entry_for("b.py".into(), &in_repo), false);
+    assert_eq!(entry_for(text(&file), &file), false);
+    assert_eq!(entry_for(remote(&file), &file), true);
     assert_eq!(
         crate::reflect::resolve_source_path(&remote(&file), &graph),
         None
     );
     fs::write(p.out.join(".graphicle_root"), remote(&p.elsewhere)).unwrap();
-    assert_eq!(entry("a.py".into()), true);
+    assert_eq!(entry_for("a.py".into(), &file), true);
     fs::write(p.out.join(".graphicle_root"), text(&p.elsewhere)).unwrap();
-    assert_eq!(entry("a.py".into()), false);
+    assert_eq!(entry_for("a.py".into(), &file), false);
+    assert_eq!(entry_for("b.py".into(), &in_repo), false);
 }
 
 #[test]
@@ -243,6 +246,18 @@ fn a_report_that_is_a_link_is_not_served() {
     fs::remove_file(&graph).unwrap();
     symlink("/dev/zero", &graph).unwrap();
     assert!(crate::serve::load_graph(&graph).is_err());
+}
+
+#[test]
+fn any_project_on_this_computer_is_served() {
+    let p = Project::new();
+    let graph = p.graph("b.py");
+    let other = Project::new();
+    let theirs = other.graph("b.py");
+    let server = crate::serve::Server::new(&graph);
+    let (path, _) = server.select(other.root.to_str()).unwrap();
+    assert_eq!(path, theirs);
+    assert_eq!(server.select(None).unwrap().0, graph);
 }
 
 #[test]

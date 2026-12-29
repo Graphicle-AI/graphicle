@@ -150,7 +150,27 @@ fn requests(path: &Path, session: &str) -> std::io::Result<(Option<String>, Opti
             .ok()
             .and_then(|record| request(&record, session))
     };
-    let mut file = std::fs::File::open(path)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(not(unix))]
+    if std::fs::symlink_metadata(path)?.file_type().is_symlink() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing to read symlink",
+        ));
+    }
+    let mut file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
     let mut line = Vec::new();
     // Each request with the byte its record starts at.
     let mut first: Option<(u64, String)> = None;
@@ -191,15 +211,18 @@ fn requests(path: &Path, session: &str) -> std::io::Result<(Option<String>, Opti
     Ok((first.map(|(_, text)| text), latest.map(|(_, text)| text)))
 }
 
-/// The note for a session that starts after a compaction: `payload` is Claude
-/// Code's SessionStart input. `None` for any other start, and when the
-/// transcript holds no request of this conversation.
-pub fn compaction_note(payload: &Value) -> Option<String> {
+/// The note for a session that starts after a compaction, confining
+/// `transcript_path` inside `root` without following symlinks.
+pub fn compaction_note_in(root: &Path, payload: &Value) -> Option<String> {
     if payload["source"] != "compact" {
         return None;
     }
-    let path = PathBuf::from(payload["transcript_path"].as_str()?);
-    if path.extension().is_none_or(|e| e != "jsonl") || !path.is_file() {
+    let given = PathBuf::from(payload["transcript_path"].as_str()?);
+    let path = crate::agent_files::ensure_within_root(root, &given, false).ok()?;
+    if path.extension().is_none_or(|e| e != "jsonl")
+        || !std::fs::symlink_metadata(&path)
+            .is_ok_and(|meta| meta.is_file() && !meta.file_type().is_symlink())
+    {
         return None;
     }
     let session = payload["session_id"].as_str().filter(|id| !id.is_empty())?;
@@ -217,6 +240,15 @@ pub fn compaction_note(payload: &Value) -> Option<String> {
         out.push_str(&format!("Latest request:\n{}\n", quoted(&latest)));
     }
     Some(out)
+}
+
+/// The note for a session that starts after a compaction: `payload` is Claude
+/// Code's SessionStart input. `None` for any other start, when
+/// `transcript_path` escapes Claude Code's transcript root or is a symlink, and
+/// when the transcript holds no request of this conversation.
+pub fn compaction_note(payload: &Value) -> Option<String> {
+    let root = capture::default_root(capture::Client::ClaudeCode)?;
+    compaction_note_in(&root, payload)
 }
 
 // ---------------------------------------------------------------- decisions
@@ -625,7 +657,7 @@ mod tests {
         summary["isCompactSummary"] = json!(true);
         let mut agent = typed("A sub-agent's task.");
         agent["isSidechain"] = json!(true);
-        let (_dir, payload) = transcript(&[
+        let (dir, payload) = transcript(&[
             copied,
             typed("<command-name>/clear</command-name>"),
             typed("Add a retry to the upload.\nKeep the old name. <private>my own note</private>"),
@@ -637,7 +669,7 @@ mod tests {
             agent,
             summary,
         ]);
-        let note = compaction_note(&payload).unwrap();
+        let note = compaction_note_in(dir.path(), &payload).unwrap();
         assert!(
             note.contains("First request:\n> Add a retry to the upload.\n> Keep the old name.\n"),
             "{note}"
@@ -652,24 +684,33 @@ mod tests {
         // Any other start gets no note, nor does a transcript without one.
         let mut other = payload.clone();
         other["source"] = json!("startup");
-        assert!(compaction_note(&other).is_none());
-        let (_dir, empty) = transcript(&[json!({"type":"summary"})]);
-        assert!(compaction_note(&empty).is_none());
+        assert!(compaction_note_in(dir.path(), &other).is_none());
+        let (empty_dir, empty) = transcript(&[json!({"type":"summary"})]);
+        assert!(compaction_note_in(empty_dir.path(), &empty).is_none());
+        // Out-of-root and symlinked transcripts are refused.
+        assert!(compaction_note_in(empty_dir.path(), &payload).is_none());
+        #[cfg(unix)]
+        {
+            let link = empty_dir.path().join("link.jsonl");
+            std::os::unix::fs::symlink(dir.path().join("s1.jsonl"), &link).unwrap();
+            let link_payload = json!({"source":"compact","session_id":"s1","transcript_path":link});
+            assert!(compaction_note_in(empty_dir.path(), &link_payload).is_none());
+        }
         // The same words twice are two requests; tool results are none, also
         // with text beside them, nor is what an editor adds to a prompt.
         let mixed = json!({"type":"user","sessionId":"s1","message":{"role":"user","content":[
             {"type":"tool_result","tool_use_id":"t","content":"ok"},{"type":"text","text":"Beside a result."}]}});
         let edited = json!({"type":"user","sessionId":"s1","message":{"role":"user","content":[
             {"type":"text","text":"<ide_opened_file>a.rs</ide_opened_file>"},{"type":"text","text":"Run it."}]}});
-        let (_dir, twice) = transcript(&[edited.clone(), typed("Fix it."), edited, mixed]);
-        let note = compaction_note(&twice).unwrap();
+        let (twice_dir, twice) = transcript(&[edited.clone(), typed("Fix it."), edited, mixed]);
+        let note = compaction_note_in(twice_dir.path(), &twice).unwrap();
         assert!(
             note.ends_with("First request:\n> Run it.\nLatest request:\n> Run it.\n"),
             "{note}"
         );
         // One request is quoted once, and a long one is cut.
-        let (_dir, one) = transcript(&[typed(&"word ".repeat(1_000))]);
-        let note = compaction_note(&one).unwrap();
+        let (one_dir, one) = transcript(&[typed(&"word ".repeat(1_000))]);
+        let note = compaction_note_in(one_dir.path(), &one).unwrap();
         assert!(!note.contains("Latest request"), "{note}");
         assert!(
             note.contains("(cut)") && note.chars().count() < 1_200,

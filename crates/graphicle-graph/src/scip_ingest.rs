@@ -136,7 +136,7 @@ fn emit_symbol_node(record: &Record<'_>, nodes: &mut Vec<Value>, seen: &mut Hash
     } else {
         record.symbol_id
     };
-    nodes.push(json!({"id":record.node_id,"label":label,"file_type":scip_kind_to_file_type(kind),"source_file":record.doc_path,"source_location":location(raw),
+    nodes.push(json!({"id":record.node_id,"label":security::sanitize_label(&json!(label)),"file_type":scip_kind_to_file_type(kind),"source_file":record.doc_path,"source_location":location(raw),
         "metadata":security::sanitize_metadata(Some(&build_scip_metadata(record.symbol_id,kind,description)))}));
 }
 fn emit_relationships(
@@ -213,7 +213,7 @@ pub fn ingest_scip_json(doc: &Value, source_file: &Value, language: &Value) -> V
                 .entry((symbol_id.into(), doc_path.into()))
                 .or_insert_with(|| node_id.clone());
             let candidates = global.entry(symbol_id.into()).or_default();
-            if !candidates.contains(&node_id) {
+            if candidates.len() < 2 && !candidates.contains(&node_id) {
                 candidates.push(node_id.clone());
             }
             records.push(Record {

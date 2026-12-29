@@ -296,11 +296,28 @@ impl Neighbors {
         edges: usize,
     ) -> crate::Result<Self> {
         let n = r.len(2)?;
+        if n > nodes {
+            return Err(crate::snapshot::corrupt("neighbor count exceeds nodes"));
+        }
         let mut row = Self::default();
         row.entries.reserve_exact(n);
+        let mut seen = (n >= INDEX_THRESHOLD).then(|| hashbrown::HashSet::with_capacity(n));
         for _ in 0..n {
             let neighbor = r.index(nodes)? as u32;
+            let duplicate = match seen.as_mut() {
+                Some(set) => !set.insert(neighbor),
+                None => row
+                    .entries
+                    .iter()
+                    .any(|&(existing, _)| existing == neighbor),
+            };
+            if duplicate {
+                return Err(crate::snapshot::corrupt("duplicate neighbor"));
+            }
             let k = r.len(1)?;
+            if k == 0 {
+                return Err(crate::snapshot::corrupt("empty neighbor edge list"));
+            }
             let mut ids = Vec::with_capacity(k);
             for _ in 0..k {
                 ids.push(r.index(edges)? as u32);

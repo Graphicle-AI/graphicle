@@ -4,7 +4,7 @@
 use serde_json::{Map, Value, json};
 use std::{
     fs::{self, OpenOptions},
-    path::Path,
+    path::{Path, PathBuf},
     sync::LazyLock,
     time::{Duration, SystemTime},
 };
@@ -199,7 +199,7 @@ fn hint_text(value: &Value, cap: usize) -> String {
     if text.chars().count() <= cap {
         text
     } else {
-        text.chars().take(cap - 1).collect::<String>() + "\u{2026}"
+        text.chars().take(cap.saturating_sub(1)).collect::<String>() + "\u{2026}"
     }
 }
 /// `n.get(key) or default`.
@@ -290,17 +290,12 @@ fn graph_hint(terms: &[String], rel_file: Option<&str>) -> Option<(String, Vec<S
             .map(|(_, _, n)| *n)
             .collect();
         if let Some((0, _, first)) = ranked.first() {
-            // An exact match's label is a search term plus "." or "()": safe to quote.
-            let label = first.get("label").map_or(Value::Null, Clone::clone);
-            command = format!(
-                "{program} explain \"{}\"",
-                label
-                    .as_str()
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| crate::python_compat::string(&label))
-            );
+            // An exact match's label is sanitized and capped before quoting.
+            let label = hint_text(first.get("label").unwrap_or(&Value::Null), 80);
+            command = format!("{program} explain \"{}\"", label.replace('"', ""));
         } else if !picked.is_empty() {
-            command = format!("{program} query \"{}\"", terms.join(" "));
+            let joined = hint_text(&Value::String(terms.join(" ")), 80);
+            command = format!("{program} query \"{}\"", joined.replace('"', ""));
         }
         picked
     };
@@ -351,12 +346,21 @@ pub fn with_hint(nudge: String, terms: &[String], rel_file: Option<&str>) -> Str
         return nudge;
     };
     let mut text = text.to_owned();
+    let mut hint_parts = Vec::new();
     if !command.is_empty() {
-        text.push_str(&format!("\nStart with: `{command}`"));
+        hint_parts.push(format!("Start with: `{command}`"));
     }
     if !lines.is_empty() {
-        text.push_str("\nWhat the graph already has for this call:\n");
-        text.push_str(&lines.join("\n"));
+        hint_parts.push(format!(
+            "What the graph already has for this call:\n{}",
+            lines.join("\n")
+        ));
+    }
+    if !hint_parts.is_empty() {
+        let framed = crate::llm_source::neutralise_sentinels(&hint_parts.join("\n"));
+        text.push_str(&format!(
+            "\n<untrusted_graph_hint>\n{framed}\n</untrusted_graph_hint>"
+        ));
     }
     out.insert(key.into(), Value::String(text));
     format!("{d}\n")
@@ -374,13 +378,15 @@ pub fn strict(flag: bool) -> bool {
     }
 }
 pub fn touch_query(graph: &Path) {
-    let out = graph.parent().unwrap_or(Path::new("."));
-    let cache = out.join("cache");
-    if crate::fsutil::own_output_folder(out, &cache).is_err() {
+    let base = graph
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let Some(cache_dir) = ensure_real_dir_chain(base, &["cache"]) else {
         return;
-    }
+    };
     let _ = crate::paths::write_output_text(
-        &cache.join("last_query_stamp"),
+        &cache_dir.join("last_query_stamp"),
         &SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap_or_default()
@@ -425,29 +431,118 @@ fn payload_text(d: &Map<String, Value>, key: &str) -> String {
         _ => String::new(),
     }
 }
-/// The folder of the per-session hook markers; `None` where it is, or lies
-/// below, a link in the output folder ([`crate::fsutil::own_output_folder`]):
-/// no marker is kept then.
-fn hook_sessions() -> Option<std::path::PathBuf> {
-    let dir = out().join("cache/hook_sessions");
-    crate::fsutil::own_output_folder(&out(), &dir).ok()?;
-    Some(dir)
+fn verified_output_base(base: &Path) -> Option<PathBuf> {
+    if crate::fsutil::is_link(base) {
+        crate::stored_paths::check_output_folder(base).ok()?;
+        Some(crate::extractors::resolution::resolved(base))
+    } else {
+        Some(base.to_path_buf())
+    }
 }
+
+fn ensure_real_dir_chain(base: &Path, parts: &[&str]) -> Option<PathBuf> {
+    let base = verified_output_base(base)?;
+    crate::paths::ensure_real_dir(&base).ok()?;
+    let mut cur = base;
+    for p in parts {
+        cur.push(p);
+        match fs::symlink_metadata(&cur) {
+            Ok(m) if m.file_type().is_symlink() || !m.is_dir() => return None,
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => match fs::create_dir(&cur) {
+                Ok(()) => {}
+                Err(ce) if ce.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let m = fs::symlink_metadata(&cur).ok()?;
+                    if m.file_type().is_symlink() || !m.is_dir() {
+                        return None;
+                    }
+                }
+                Err(_) => return None,
+            },
+            Err(_) => return None,
+        }
+    }
+    Some(cur)
+}
+
+fn existing_real_dir_chain(base: &Path, parts: &[&str]) -> std::io::Result<Option<PathBuf>> {
+    let base = if crate::fsutil::is_link(base) {
+        crate::stored_paths::check_output_folder(base).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "refusing symlink directory",
+            )
+        })?;
+        crate::extractors::resolution::resolved(base)
+    } else {
+        base.to_path_buf()
+    };
+    crate::paths::verify_real_parent_chain(&base)?;
+    let mut cur = base;
+    match fs::symlink_metadata(&cur) {
+        Ok(m) if m.file_type().is_symlink() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "refusing symlink directory",
+            ));
+        }
+        Ok(m) if !m.is_dir() => return Ok(None),
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    }
+    for p in parts {
+        cur.push(p);
+        match fs::symlink_metadata(&cur) {
+            Ok(m) if m.file_type().is_symlink() => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "refusing symlink directory",
+                ));
+            }
+            Ok(m) if !m.is_dir() => return Ok(None),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(Some(cur))
+}
+
 /// Best-effort removal of per-session hook markers older than a day. Only the
 /// markers' own names go; upstream removes every old file of the folder.
 fn gc_hook_session_markers(dir: &Path) {
+    let Ok(dir_meta) = fs::symlink_metadata(dir) else {
+        return;
+    };
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return;
+    }
     if let Ok(it) = fs::read_dir(dir) {
         for e in it.flatten() {
+            let Ok(ft) = e.file_type() else {
+                continue;
+            };
+            if !ft.is_file() {
+                continue;
+            }
             let name = e.file_name();
             let name = name.to_string_lossy();
             if !(name.ends_with(".nudges") || name.ends_with(".denied")) {
                 continue;
             }
-            if e.metadata()
-                .and_then(|m| m.modified())
+            let entry_path = dir.join(e.file_name());
+            let Ok(meta) = fs::symlink_metadata(&entry_path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                continue;
+            }
+            if meta
+                .modified()
                 .is_ok_and(|t| t.elapsed().unwrap_or_default() > Duration::from_secs(86400))
             {
-                let _ = fs::remove_file(e.path());
+                let _ = fs::remove_file(&entry_path);
             }
         }
     }
@@ -463,7 +558,7 @@ pub fn reset_hook_session(session: &str) -> std::io::Result<()> {
     if key.is_empty() {
         return Ok(());
     }
-    let Some(dir) = hook_sessions().filter(|dir| dir.is_dir()) else {
+    let Some(dir) = existing_real_dir_chain(&out(), &["cache", "hook_sessions"])? else {
         return Ok(());
     };
     let own = regex::Regex::new(&format!(
@@ -473,11 +568,17 @@ pub fn reset_hook_session(session: &str) -> std::io::Result<()> {
     .unwrap();
     for entry in fs::read_dir(&dir)? {
         let entry = entry?;
-        if own.is_match(&entry.file_name().to_string_lossy())
-            && let Err(e) = fs::remove_file(entry.path())
-            && e.kind() != std::io::ErrorKind::NotFound
+        if entry.file_type().is_ok_and(|t| t.is_file())
+            && own.is_match(&entry.file_name().to_string_lossy())
         {
-            return Err(e);
+            let target = dir.join(entry.file_name());
+            if fs::symlink_metadata(&target)
+                .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+                && let Err(e) = fs::remove_file(&target)
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(e);
+            }
         }
     }
     Ok(())
@@ -487,15 +588,13 @@ pub fn mark_denied(session: &str) -> bool {
     if sid.is_empty() {
         return false;
     }
-    let Some(dir) = hook_sessions().filter(|dir| fs::create_dir_all(dir).is_ok()) else {
+    let Some(dir) = ensure_real_dir_chain(&out(), &["cache", "hook_sessions"]) else {
         return false;
     };
-    if OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(dir.join(format!("{sid}.denied")))
-        .is_err()
-    {
+    let marker = dir.join(format!("{sid}.denied"));
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    if crate::fsutil::open_write_no_follow(&marker, &opts).is_err() {
         return false;
     }
     gc_hook_session_markers(&dir);
@@ -529,10 +628,13 @@ pub fn nudge_allowed(payload: &Map<String, Value>) -> bool {
         key.push('-');
         key.extend(digest.iter().take(8).map(|b| format!("{b:02x}")));
     }
-    let Some(dir) = hook_sessions().filter(|dir| fs::create_dir_all(dir).is_ok()) else {
+    let Some(dir) = ensure_real_dir_chain(&out(), &["cache", "hook_sessions"]) else {
         return !stamp;
     };
     let marker = dir.join(format!("{key}.nudges"));
+    if crate::fsutil::is_link(&marker) {
+        return !stamp;
+    }
     let count = crate::fsutil::read_local(&marker)
         .ok()
         .and_then(|bytes| String::from_utf8(bytes).ok())
@@ -569,11 +671,18 @@ pub fn nudge_allowed(payload: &Map<String, Value>) -> bool {
 /// `.exe`; `args` are the tokens after it; `piped` says the segment reads a
 /// pipe. A word in prose, a quoted argument or a heredoc body is never one.
 pub fn bash_commands(cmd: &str) -> Vec<(String, Vec<String>, bool)> {
+    static HEREDOC_RE: LazyLock<fancy_regex::Regex> =
+        LazyLock::new(|| fancy_regex::Regex::new(r#"<<-?\s*(['\"]?)(\w+)\1"#).unwrap());
+    static SINGLE_QUOTE_RE: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"'[^']*'").unwrap());
+    static DOUBLE_QUOTE_RE: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r#""[^"]*""#).unwrap());
+    static OPERATORS_RE: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"\|\|?|[;&\n]|\$\(|`|\(|\)|\{|\}").unwrap());
     let mut commands = Vec::new();
-    let heredoc = fancy_regex::Regex::new(r#"<<-?\s*(['\"]?)(\w+)\1"#).unwrap();
     let mut text = cmd.to_string();
     let mut pos = 0;
-    while let Ok(Some(cap)) = heredoc.captures_from_pos(&text, pos) {
+    while let Ok(Some(cap)) = HEREDOC_RE.captures_from_pos(&text, pos) {
         let Some(nl) = text[cap.get(0).unwrap().end()..]
             .find('\n')
             .map(|n| n + cap.get(0).unwrap().end())
@@ -598,18 +707,12 @@ pub fn bash_commands(cmd: &str) -> Vec<(String, Vec<String>, bool)> {
     }
     // A quoted span becomes one placeholder word: never the executable, but
     // a quoted sed/awk program is still an operand (Graphify 0.9.101).
-    text = regex::Regex::new(r"'[^']*'")
-        .unwrap()
-        .replace_all(&text, "Q")
-        .into_owned();
-    text = regex::Regex::new(r#""[^"]*""#)
-        .unwrap()
-        .replace_all(&text, "Q")
-        .into_owned();
+    text = SINGLE_QUOTE_RE.replace_all(&text, "Q").into_owned();
+    text = DOUBLE_QUOTE_RE.replace_all(&text, "Q").into_owned();
     // Command segments split at shell operators, each knowing whether it
     // reads a pipe; a pipe carries over the empty segments of `|&` and of a
     // pipeline continued on the next line.
-    let operators = regex::Regex::new(r"\|\|?|[;&\n]|\$\(|`|\(|\)|\{|\}").unwrap();
+    let operators = &*OPERATORS_RE;
     let mut segments: Vec<(Option<&str>, &str)> = Vec::new();
     let mut start = 0;
     let mut before = None;
@@ -837,13 +940,10 @@ pub fn target_indexed(file: &str, root: &Path) -> bool {
         return true;
     }
     let path = out().join("manifest.json");
-    let Ok(meta) = path.metadata() else {
+    let Ok(raw) = crate::fsutil::read_local_bounded(&path, 2_000_000) else {
         return true;
     };
-    if meta.len() > 2_000_000 {
-        return true;
-    }
-    let Ok(data) = crate::install_fs::settings(&path) else {
+    let Ok(data) = serde_json::from_slice::<Value>(&raw) else {
         return true;
     };
     let Some(keys) = data.as_object().filter(|m| !m.is_empty()) else {
@@ -902,9 +1002,12 @@ pub fn under_out(target: &str, root: &Path, configured: &str, windows: bool) -> 
 /// file's MD5; any doubt keeps the file stale.
 pub fn target_matches_manifest(file_path: &str, root: &Path) -> bool {
     use std::io::Read;
-    let Ok(file) = fs::File::open(out().join("manifest.json")) else {
+    let Ok(file) = crate::fsutil::open_local(&out().join("manifest.json")) else {
         return false;
     };
+    if !file.metadata().is_ok_and(|m| m.is_file()) {
+        return false;
+    }
     let mut raw = Vec::new();
     if file.take(2_000_001).read_to_end(&mut raw).is_err() || raw.len() > 2_000_000 {
         return false;
@@ -974,7 +1077,9 @@ pub fn search_is_outside_project(t: &Map<String, Value>) -> bool {
         {
             return false;
         }
-        let short = regex::Regex::new(r"^-[nriIvVwxlLchHqsoEFGPRUa]+$").unwrap();
+        static SHORT_GREP_RE: LazyLock<regex::Regex> =
+            LazyLock::new(|| regex::Regex::new(r"^-[nriIvVwxlLchHqsoEFGPRUa]+$").unwrap());
+        let short = &*SHORT_GREP_RE;
         let mut positional = vec![];
         let mut explicit_pattern = false;
         let mut options = true;
@@ -1035,7 +1140,9 @@ pub fn search_is_outside_project(t: &Map<String, Value>) -> bool {
                 .unwrap_or_default(),
         ]
     };
-    let glob = regex::Regex::new(r"[$`*?\[\]{}~]").unwrap();
+    static GLOB_RE: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"[$`*?\[\]{}~]").unwrap());
+    let glob = &*GLOB_RE;
     if paths.is_empty()
         || paths
             .iter()
@@ -1480,5 +1587,66 @@ mod tests {
         }
         let absolute = root.join("artifacts/graphicle/report.py");
         assert!(under_out(&absolute.to_string_lossy(), &root, out, false));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hook_session_dirs_and_gc_refuse_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let top = crate::fsutil::resolve_missing(dir.path()).unwrap();
+        let outside = top.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let out_dir = top.join(".graphicle");
+        std::fs::create_dir_all(out_dir.join("cache")).unwrap();
+        std::os::unix::fs::symlink(&outside, out_dir.join("cache/hook_sessions")).unwrap();
+        assert!(super::ensure_real_dir_chain(&out_dir, &["cache", "hook_sessions"]).is_none());
+        assert!(super::existing_real_dir_chain(&out_dir, &["cache", "hook_sessions"]).is_err());
+
+        let real_sessions = top.join("real_sessions");
+        std::fs::create_dir_all(&real_sessions).unwrap();
+        let victim = outside.join("victim.nudges");
+        std::fs::write(&victim, "keep").unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(90_000);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&victim)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        std::os::unix::fs::symlink(&victim, real_sessions.join("link.nudges")).unwrap();
+        let other = real_sessions.join("note.txt");
+        std::fs::write(&other, "keep").unwrap();
+        let stale_real = real_sessions.join("stale.nudges");
+        std::fs::write(&stale_real, "1").unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&stale_real)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+
+        super::gc_hook_session_markers(&real_sessions);
+        assert!(victim.exists(), "symlink target must not be deleted");
+        assert!(
+            std::fs::symlink_metadata(real_sessions.join("link.nudges")).is_ok(),
+            "symlink marker must not be unlinked"
+        );
+        assert!(other.exists(), "non-marker file must not be deleted");
+        assert!(
+            !stale_real.exists(),
+            "stale regular marker should be pruned"
+        );
+
+        let outside_stale = outside.join("stale.nudges");
+        std::fs::write(&outside_stale, "1").unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&outside_stale)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        super::gc_hook_session_markers(&out_dir.join("cache/hook_sessions"));
+        assert!(outside_stale.exists());
     }
 }

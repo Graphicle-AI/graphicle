@@ -17,6 +17,7 @@ use quick_xml::{
 };
 use serde_json::{Value, json};
 use std::{
+    collections::HashSet,
     ffi::OsString,
     io::{Cursor, Read},
     path::{Path, PathBuf},
@@ -317,6 +318,7 @@ fn epub_spine(archive: &mut zip::ZipArchive<Cursor<&[u8]>>) -> Result<Vec<String
     let references = entries(&bytes, b"itemref")?;
     let directory = Path::new(package).parent().unwrap_or(Path::new(""));
     let mut names = Vec::new();
+    let mut seen = HashSet::new();
     for reference in references {
         if reference.get("linear").is_some_and(|s| s == "no") {
             continue;
@@ -333,7 +335,12 @@ fn epub_spine(archive: &mut zip::ZipArchive<Cursor<&[u8]>>) -> Result<Vec<String
         }
         let relative = directory.join(href).to_string_lossy().replace('\\', "/");
         crate::store::path(&relative)?;
-        names.push(relative);
+        if seen.insert(relative.clone()) {
+            names.push(relative);
+            if names.len() > max_entries() {
+                return Err(Error::bad("EPUB spine exceeds archive entry limit"));
+            }
+        }
     }
     if names.is_empty() {
         return Err(Error::bad("EPUB has no readable spine"));
@@ -381,8 +388,15 @@ fn zip_text(bytes: &[u8], ext: &str) -> Result<String> {
         });
     }
     let mut output = String::new();
+    let mut expanded = 0u64;
     for name in names {
         let part = member(&mut archive, &name)?;
+        expanded = expanded
+            .checked_add(part.len() as u64)
+            .ok_or_else(|| Error::bad("Document size overflow"))?;
+        if expanded > max_expanded() {
+            return Err(Error::bad("Expanded document exceeds limits"));
+        }
         let text = if ext == "epub" {
             html_text(&part)?
         } else {
@@ -398,7 +412,212 @@ fn zip_text(bytes: &[u8], ext: &str) -> Result<String> {
     }
     bounded(output)
 }
+const MAX_HTML_DEPTH: usize = 2048;
+const MAX_HTML_TAGS: usize = 500_000;
+
+/// Refuses a page whose elements nest too deeply, or are too many, before the
+/// HTML library lays them out. It reads the markup as an HTML parser does: a
+/// `<` that begins no tag is text, a quote delimits only an attribute's value,
+/// and what a script or a style sheet holds is no markup. Elements that end
+/// without an end tag (`<p>`, `<li>`, `<td>`) do not nest.
+fn html_nesting_guard(bytes: &[u8]) -> Result<()> {
+    let mut depth = 0usize;
+    let mut tags = 0usize;
+    // Within `<svg>` and `<math>`, `<style>` and `<script>` hold markup.
+    let mut foreign = 0usize;
+    // No longer once a script or style sheet has no end tag: what follows it
+    // is counted, and the file is not searched again.
+    let mut skip_raw = true;
+    let mut i = 0usize;
+    while let Some(next) = bytes[i..].iter().position(|b| *b == b'<') {
+        i += next;
+        let rest = &bytes[i..];
+        if rest.starts_with(b"<!--") {
+            let Some(length) = html_comment(rest) else {
+                break;
+            };
+            i += length;
+            continue;
+        }
+        let closing = rest.get(1) == Some(&b'/');
+        let start = 1 + usize::from(closing);
+        let first = rest.get(start).copied().unwrap_or(b' ');
+        if !first.is_ascii_alphabetic() {
+            // A document type, a processing instruction or a wrong end tag
+            // ends at the next `>`; any other `<` is text.
+            if closing || matches!(first, b'!' | b'?') {
+                let Some(end) = rest.iter().position(|b| *b == b'>') else {
+                    break;
+                };
+                i += end;
+            }
+            i += 1;
+            continue;
+        }
+        let name_end = rest
+            .iter()
+            .skip(start)
+            .position(|b| b.is_ascii_whitespace() || matches!(b, b'/' | b'>'))
+            .map_or(rest.len(), |length| start + length);
+        // A tag that the file ends in is dropped, with all that it holds.
+        let Some(length) = html_tag(rest, name_end) else {
+            break;
+        };
+        tags += 1;
+        if tags > MAX_HTML_TAGS {
+            return Err(Error::bad("HTML element limit exceeded"));
+        }
+        i += length;
+        let name = rest[start..name_end].to_ascii_lowercase();
+        let name = name.as_slice();
+        if html_never_nests(name) {
+            continue;
+        }
+        let in_foreign = matches!(name, b"svg" | b"math");
+        if closing {
+            depth = depth.saturating_sub(1);
+            foreign = foreign.saturating_sub(usize::from(in_foreign));
+            continue;
+        }
+        if rest[length - 2] == b'/' {
+            continue;
+        }
+        depth += 1;
+        if depth > MAX_HTML_DEPTH {
+            return Err(Error::bad("HTML nesting limit exceeded"));
+        }
+        foreign += usize::from(in_foreign);
+        if skip_raw && foreign == 0 && matches!(name, b"script" | b"style") {
+            match html_end_tag(&bytes[i..], name) {
+                Some(end) => i += end,
+                None => skip_raw = false,
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Elements that hold nothing, and those whose end tag may be left out: the
+/// next one of their kind ends them.
+fn html_never_nests(name: &[u8]) -> bool {
+    matches!(
+        name,
+        b"area"
+            | b"base"
+            | b"br"
+            | b"col"
+            | b"embed"
+            | b"hr"
+            | b"img"
+            | b"input"
+            | b"link"
+            | b"meta"
+            | b"param"
+            | b"source"
+            | b"track"
+            | b"wbr"
+            | b"html"
+            | b"head"
+            | b"body"
+            | b"p"
+            | b"li"
+            | b"dt"
+            | b"dd"
+            | b"rt"
+            | b"rp"
+            | b"optgroup"
+            | b"option"
+            | b"caption"
+            | b"colgroup"
+            | b"thead"
+            | b"tbody"
+            | b"tfoot"
+            | b"tr"
+            | b"td"
+            | b"th"
+    )
+}
+
+/// The length of the comment that `rest` begins with, if it ends.
+fn html_comment(rest: &[u8]) -> Option<usize> {
+    let body = &rest[4..];
+    if body.starts_with(b">") {
+        return Some(5);
+    }
+    if body.starts_with(b"->") {
+        return Some(6);
+    }
+    (4..rest.len()).find_map(|at| {
+        if rest[at..].starts_with(b"-->") {
+            Some(at + 3)
+        } else if rest[at..].starts_with(b"--!>") {
+            Some(at + 4)
+        } else {
+            None
+        }
+    })
+}
+
+/// The length of the tag that `rest` begins with, if it ends. `at` is where
+/// its name does.
+fn html_tag(rest: &[u8], mut at: usize) -> Option<usize> {
+    // Whether an attribute was named whose value may follow.
+    let mut named = false;
+    loop {
+        match *rest.get(at)? {
+            b'>' => return Some(at + 1),
+            b'=' if named => {
+                named = false;
+                at += 1;
+                while rest.get(at)?.is_ascii_whitespace() {
+                    at += 1;
+                }
+                let quote = rest[at];
+                if matches!(quote, b'"' | b'\'') {
+                    at += 2 + rest[at + 1..].iter().position(|b| *b == quote)?;
+                } else {
+                    while !rest.get(at)?.is_ascii_whitespace() && rest[at] != b'>' {
+                        at += 1;
+                    }
+                }
+            }
+            byte => {
+                if byte == b'/' {
+                    named = false;
+                } else if !byte.is_ascii_whitespace() {
+                    named = true;
+                }
+                at += 1;
+            }
+        }
+    }
+}
+
+/// Where the end tag of `name` begins in what a script or style sheet holds.
+fn html_end_tag(rest: &[u8], name: &[u8]) -> Option<usize> {
+    let mut at = 0;
+    while let Some(next) = rest[at..].windows(2).position(|pair| pair == b"</") {
+        at += next;
+        let after = &rest[at + 2..];
+        if after
+            .get(..name.len())
+            .is_some_and(|found| found.eq_ignore_ascii_case(name))
+            && after
+                .get(name.len())
+                .is_some_and(|b| b.is_ascii_whitespace() || matches!(b, b'/' | b'>'))
+        {
+            return Some(at);
+        }
+        at += 2;
+    }
+    None
+}
+
 fn html_text(bytes: &[u8]) -> Result<String> {
+    if bytes.is_empty() || bytes.len() > max_binary() {
+        return Err(document_size());
+    }
+    html_nesting_guard(bytes)?;
     let text = html2text::from_read(Cursor::new(bytes), 100)
         .map_err(|_| Error::bad("HTML conversion failed"))?;
     bounded(text)
@@ -703,6 +922,70 @@ fn sheet_text<T: CellType + Into<Data>>(
     Ok(())
 }
 
+const MAX_SHEETS: usize = 200;
+
+fn read_biff12_uvar(bytes: &[u8], pos: &mut usize) -> Option<u32> {
+    let mut val = 0u32;
+    for shift in [0u32, 7, 14, 21] {
+        let &b = bytes.get(*pos)?;
+        *pos += 1;
+        val |= u32::from(b & 0x7f) << shift;
+        if b & 0x80 == 0 {
+            return Some(val);
+        }
+    }
+    None
+}
+
+/// Refuses an `.xlsb` sheet by the rule of [`sheet_range`], the one `.xlsx`
+/// sheets follow: by the cells from its first filled one to its last. The
+/// size it declares, its rows without cells and its cells that hold only a
+/// style take no room.
+fn check_xlsb_worksheet(bin: &[u8]) -> Result<()> {
+    let mut pos = 0usize;
+    let mut row = 0u64;
+    let mut min_row = u64::MAX;
+    let mut max_row = 0u64;
+    let mut min_col = u64::MAX;
+    let mut max_col = 0u64;
+    while pos < bin.len() {
+        let Some(rec_id) = read_biff12_uvar(bin, &mut pos) else {
+            break;
+        };
+        let Some(rec_len) = read_biff12_uvar(bin, &mut pos) else {
+            break;
+        };
+        let end = pos.saturating_add(rec_len as usize);
+        let Some(payload) = bin.get(pos..end) else {
+            break;
+        };
+        pos = end;
+        let Some(&first) = payload.first_chunk::<4>() else {
+            continue;
+        };
+        let first = u64::from(u32::from_le_bytes(first));
+        match rec_id {
+            // BrtRowHdr begins with the row of the cells that follow it.
+            0x0000 => row = first,
+            // The BrtCell* and BrtFmla* records of a value begin with its
+            // column. 0x0001 is a blank cell.
+            0x0002..=0x000A => {
+                min_row = min_row.min(row);
+                max_row = max_row.max(row);
+                min_col = min_col.min(first);
+                max_col = max_col.max(first);
+                let rows = max_row - min_row + 1;
+                let cols = max_col - min_col + 1;
+                if rows.saturating_mul(cols) > SHEET_CELLS {
+                    return Err(Error::bad("Spreadsheet coordinate limit reached"));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 fn sheets(bytes: &[u8]) -> Result<String> {
     let invalid = || Error::bad("Invalid spreadsheet");
     let source = || Cursor::new(bytes);
@@ -719,6 +1002,29 @@ fn sheets(bytes: &[u8]) -> Result<String> {
         if let Ok(book) = Xlsx::new(source()) {
             Sheets::Xlsx(book)
         } else if let Ok(book) = Xlsb::new(source()) {
+            let mut expanded = 0u64;
+            for i in 0..zipped.len() {
+                let part = zipped
+                    .by_index(i)
+                    .map_err(|_| Error::bad("Invalid spreadsheet archive"))?;
+                if !part.name().ok().is_some_and(|name| {
+                    name.starts_with("xl/worksheets/") && name.ends_with(".bin")
+                }) {
+                    continue;
+                }
+                let mut buf = Vec::new();
+                part.take(max_binary() as u64 + 1).read_to_end(&mut buf)?;
+                if buf.len() > max_binary() {
+                    return Err(Error::bad("Document part exceeds limits"));
+                }
+                expanded = expanded
+                    .checked_add(buf.len() as u64)
+                    .ok_or_else(|| Error::bad("Document size overflow"))?;
+                if expanded > max_expanded() {
+                    return Err(Error::bad("Expanded document exceeds limits"));
+                }
+                check_xlsb_worksheet(&buf)?;
+            }
             Sheets::Xlsb(book)
         } else {
             open_document_cells(&member(&mut zipped, "content.xml").map_err(|_| invalid())?)?;
@@ -726,7 +1032,7 @@ fn sheets(bytes: &[u8]) -> Result<String> {
         }
     };
     let names = book.sheet_names();
-    if names.len() > 200 {
+    if names.len() > MAX_SHEETS {
         return Err(Error::bad("Spreadsheet has too many sheets"));
     }
     let mut output = String::new();
@@ -929,11 +1235,28 @@ pub fn extract(name: &str, bytes: &[u8]) -> Result<Value> {
     let dir = tempfile::tempdir()?;
     let input = dir.path().join(format!("source.{}", extension(name)));
     std::fs::write(&input, bytes)?;
+    let limits = crate::limits::current();
     let mut command = crate::platform::program(executable);
     command
         .arg("document-worker")
         .arg(&input)
         .env(WORKER_MEMORY_VARIABLE, WORKER_MEMORY.to_string())
+        .env(
+            crate::limits::variable("document_bytes"),
+            limits.document_bytes.to_string(),
+        )
+        .env(
+            crate::limits::variable("document_text_bytes"),
+            limits.document_text_bytes.to_string(),
+        )
+        .env(
+            crate::limits::variable("archive_bytes"),
+            limits.archive_bytes.to_string(),
+        )
+        .env(
+            crate::limits::variable("archive_entries"),
+            limits.archive_entries.to_string(),
+        )
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null());
@@ -1152,27 +1475,80 @@ fn native_document(name: &str, bytes: &[u8]) -> Result<Value> {
     Ok(value)
 }
 
+fn is_forgotten_binary(
+    db: &crate::db::Connection,
+    repository: &str,
+    connector: &Value,
+    source_id: &str,
+) -> Result<bool> {
+    if crate::deletion::forgotten(db, s(connector, "id"), source_id)? {
+        return Ok(true);
+    }
+    let namesakes = crate::store::rows(
+        db,
+        "SELECT id FROM am_connectors WHERE repository_id=? AND kind='jsonl' AND name=? AND id!=?",
+        params![repository, s(connector, "name"), s(connector, "id")],
+    )?;
+    if namesakes.is_empty()
+        || one(
+            db,
+            "SELECT id FROM am_connector_docs WHERE connector_id=? AND id=?",
+            params![s(connector, "id"), source_id],
+        )?
+        .is_some()
+    {
+        return Ok(false);
+    }
+    for other in &namesakes {
+        if crate::deletion::forgotten(db, s(other, "id"), source_id)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 impl Store {
     pub fn import_binary(&self, workspace: &str, token: &str, args: &Value) -> Result<Value> {
-        self.authorized(workspace, token, "collect", |db, p| {
-            repo(db, p, string(args, "repository_id", 100)?)
-        })?;
         let name = string(args, "name", 1000)?;
+        let repository_arg = string(args, "repository_id", 100)?;
+        let connector_arg = string(args, "connector_id", 100)?;
+        let source_id = args["source_id"].as_str().unwrap_or(name);
+        if source_id.is_empty() || source_id.len() > 500 {
+            return Err(Error::bad("Invalid document source ID"));
+        }
+        // Validate authorization, active jsonl connector, ACL, and tombstone BEFORE decoding/extracting.
+        self.authorized_read(workspace, token, "collect", |db, p| {
+            let repository = repo(db, p, repository_arg)?;
+            let mut connector = one(
+                db,
+                "SELECT * FROM am_connectors WHERE repository_id=? AND id=? AND kind='jsonl' AND state='active'",
+                params![s(&repository, "id"), connector_arg],
+            )?
+            .ok_or_else(|| Error::bad("Choose a file-import connector"))?;
+            decode(&mut connector, "config")?;
+            if !crate::memory::acl_allows(&connector["config"]["acl"], p) {
+                return Err(Error::denied());
+            }
+            if is_forgotten_binary(db, s(&repository, "id"), &connector, source_id)? {
+                return Err(Error::conflict(
+                    "This document was forgotten, so it is not stored again. Import it with another source_id if it is another document",
+                ));
+            }
+            Ok(())
+        })?;
         let encoded = string(args, "base64", max_binary() * 4 / 3 + 4)?;
         let bytes = STANDARD
             .decode(encoded)
             .map_err(|_| Error::bad("Invalid base64 document"))?;
         let parsed = extract(name, &bytes)?;
         self.authorized(workspace,token,"collect",|db,p|{
-            let repository=repo(db,p,string(args,"repository_id",100)?)?;
-            let mut connector=one(db,"SELECT * FROM am_connectors WHERE repository_id=? AND id=? AND kind='jsonl' AND state='active'",params![s(&repository,"id"),string(args,"connector_id",100)?])?.ok_or_else(||Error::bad("Choose a file-import connector"))?;
+            let repository=repo(db,p,repository_arg)?;
+            let mut connector=one(db,"SELECT * FROM am_connectors WHERE repository_id=? AND id=? AND kind='jsonl' AND state='active'",params![s(&repository,"id"),connector_arg])?.ok_or_else(||Error::bad("Choose a file-import connector"))?;
             decode(&mut connector,"config")?;
             if !crate::memory::acl_allows(&connector["config"]["acl"],p){return Err(Error::denied());}
-            let source_id=args["source_id"].as_str().unwrap_or(name);
-            if source_id.is_empty()||source_id.len()>500{return Err(Error::bad("Invalid document source ID"));}
+            let full_id=format!("connector:{}:{source_id}",s(&connector,"id"));
             let document=json!({"id":source_id,"title":name,"content":parsed["text"],"source_timestamp":args["source_timestamp"],"metadata":{"original_sha256":parsed["original_sha256"],"parser":parsed["parser"],"original_bytes":bytes.len(),"coordinates":parsed["coordinates"]}});
             if crate::connectors::forgotten_here(db,&connector,&crate::connectors::namesakes(db,&connector)?,&document)?{return Err(Error::conflict("This document was forgotten, so it is not stored again. Import it with another source_id if it is another document"));}
-            let full_id=format!("connector:{}:{source_id}",s(&connector,"id"));
             crate::connectors::original_room(db,s(&repository,"id"),&full_id,s(&parsed,"original_sha256"),bytes.len(),self.limits()?.retained_original_bytes)?;
             let scan=id();
             crate::connectors::stage(db,&connector,&scan,&document)?;
@@ -1184,7 +1560,7 @@ impl Store {
         })
     }
     pub fn original_document(&self, workspace: &str, token: &str, args: &Value) -> Result<Value> {
-        self.authorized(workspace,token,"read",|db,p|{
+        self.authorized_read(workspace,token,"read",|db,p|{
             let repository=repo(db,p,string(args,"repository_id",100)?)?;
             let docs=crate::memory::documents(db,&repository,p)?;
             let source_id=string(args,"source_id",1500)?;
@@ -1205,6 +1581,88 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Pages that leave out the end tags HTML lets them leave out, and pages
+    /// whose text or scripts hold `<` and quotes, are read whole.
+    #[test]
+    fn valid_html_is_not_refused_for_its_nesting() {
+        let many = MAX_HTML_DEPTH * 2;
+        let pages = [
+            ("p", "<p>word ".repeat(many)),
+            ("li", format!("<ul>{}</ul>", "<li>word ".repeat(many))),
+            (
+                "tr and td",
+                format!("<table>{}</table>", "<tr><td>one<td>word".repeat(many)),
+            ),
+            (
+                "option",
+                format!("<select>{}</select><p>word", "<option>one".repeat(many)),
+            ),
+            (
+                "dt and dd",
+                format!("<dl>{}</dl>", "<dt>one<dd>word".repeat(many)),
+            ),
+            (
+                "script",
+                format!(
+                    "<script>for (;i<n;) x += '<div>' + \"it's\";{}</script><p>word",
+                    "if (a<b) y('<div>');".repeat(many)
+                ),
+            ),
+            (
+                "style",
+                format!("<STYLE>{}</Style ><p>word", "/* <div> */".repeat(many)),
+            ),
+            ("text", format!("<p>{}word", "a < b, a <3, ".repeat(many))),
+            (
+                "attributes",
+                format!("{}<p>word", "<p><img alt='a>b' src=x>".repeat(many)),
+            ),
+        ];
+        for (what, page) in &pages {
+            let read = html_text(page.as_bytes()).map(|text| text.contains("word"));
+            assert!(matches!(read, Ok(true)), "{what}: {read:?}");
+        }
+    }
+
+    /// No quote, comment or script hides elements that do nest.
+    #[test]
+    fn html_that_nests_too_deeply_is_refused_wherever_it_stands() {
+        let deep = "<div>".repeat(MAX_HTML_DEPTH + 1);
+        for before in [
+            "",
+            "<p>it's 5\" < 6\" ",
+            "<p title=a\"b>",
+            "<p \">",
+            "<br/=\">",
+            "<!-->",
+            "<!--->",
+            "<!-- a --!>",
+            "<!doctype html \">",
+            "<? ' >",
+            "</ ' >",
+            "<script>'<!--</script>",
+            "<script/>",
+            "<style>a",
+            "<svg><style>",
+            "<li></li></p></td>",
+        ] {
+            let page = format!("{before}{deep}");
+            let refused = html_nesting_guard(page.as_bytes()).unwrap_err();
+            assert_eq!(refused.message, "HTML nesting limit exceeded", "{before}");
+        }
+        let closed = "<div></div>".repeat(MAX_HTML_DEPTH + 1);
+        assert!(html_nesting_guard(closed.as_bytes()).is_ok());
+        let many = "<b></b>".repeat(MAX_HTML_TAGS / 2 + 1);
+        let refused = html_nesting_guard(many.as_bytes()).unwrap_err();
+        assert_eq!(refused.message, "HTML element limit exceeded");
+        // What the file ends in is searched once, not once for each `<`.
+        let started = std::time::Instant::now();
+        for unfinished in ["<style></", "<a b=\"", "<!--", "</script", "</ ", "<!a "] {
+            let _ = html_nesting_guard(unfinished.repeat(400_000).as_bytes());
+        }
+        assert!(started.elapsed() < std::time::Duration::from_secs(20));
+    }
 
     #[test]
     fn document_helper_treats_an_empty_variable_as_unset() {

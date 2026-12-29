@@ -76,7 +76,7 @@ pub fn to_graphml(graph: &Graph, communities: &Communities, output: &Path) -> Re
         .cloned()
         .unwrap_or_default()
         .into_iter()
-        .map(|(k, v)| Ok((k, scalar(&v)?)))
+        .map(|(k, v)| Ok((strip_xml_illegal(&k), scalar(&v)?)))
         .collect::<Result<Map<_, _>>>()?;
     let nodes = graph
         .nodes
@@ -84,7 +84,7 @@ pub fn to_graphml(graph: &Graph, communities: &Communities, output: &Path) -> Re
         .map(|n| {
             n.attributes
                 .iter()
-                .map(|(k, v)| Ok((k.to_string(), scalar(v)?)))
+                .map(|(k, v)| Ok((strip_xml_illegal(k), scalar(v)?)))
                 .collect::<Result<Map<_, _>>>()
         })
         .collect::<Result<Vec<_>>>()?;
@@ -95,7 +95,7 @@ pub fn to_graphml(graph: &Graph, communities: &Communities, output: &Path) -> Re
             e.attributes
                 .iter()
                 .filter(|(k, _)| !k.starts_with('_'))
-                .map(|(k, v)| Ok((k.to_string(), scalar(v)?)))
+                .map(|(k, v)| Ok((strip_xml_illegal(k), scalar(v)?)))
                 .collect::<Result<Map<_, _>>>()
         })
         .collect::<Result<Vec<_>>>()?;
@@ -152,20 +152,23 @@ pub fn to_graphml(graph: &Graph, communities: &Communities, output: &Path) -> Re
     };
     text.push_str(&data("graph", &graph_attrs, "    "));
     for (i, n) in graph.nodes.iter().enumerate() {
-        text.push_str(&format!("    <node id=\"{}\">\n", xml_attr(&string(&n.id))));
+        text.push_str(&format!(
+            "    <node id=\"{}\">\n",
+            xml_attr(&strip_xml_illegal(&string(&n.id)))
+        ));
         text.push_str(&data("node", &nodes[i], "      "));
         text.push_str("    </node>\n")
     }
     for (i, (u, v, e)) in graph.ordered_edges().iter().enumerate() {
         let key = if graph.multigraph {
-            format!(" id=\"{}\"", xml_attr(&string(&e.key)))
+            format!(" id=\"{}\"", xml_attr(&strip_xml_illegal(&string(&e.key))))
         } else {
             String::new()
         };
         text.push_str(&format!(
             "    <edge source=\"{}\" target=\"{}\"{key}>\n",
-            xml_attr(&string(&graph.nodes[*u].id)),
-            xml_attr(&string(&graph.nodes[*v].id))
+            xml_attr(&strip_xml_illegal(&string(&graph.nodes[*u].id))),
+            xml_attr(&strip_xml_illegal(&string(&graph.nodes[*v].id)))
         ));
         text.push_str(&data("edge", &edges[i], "      "));
         text.push_str("    </edge>\n")
@@ -179,7 +182,7 @@ pub fn to_graphml(graph: &Graph, communities: &Communities, output: &Path) -> Re
         .map_or_else(|| "graph.graphml".into(), |n| n.to_string_lossy());
     // The destination folder is made first (Graphify 0.9.120).
     if let Some(parent) = output.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent).map_err(crate::Error::from)?;
+        paths::ensure_real_dir(parent).map_err(crate::Error::from)?;
     }
     paths::replace_file(
         output,
@@ -198,7 +201,7 @@ fn random_position(rng: &mut Mt19937) -> f64 {
 /// SVG export): a null, bool, non-numeric or non-finite weight counts 1.0
 /// and a numeric string its value, instead of failing.
 fn weights(graph: &Graph, safe: bool) -> Result<Vec<BTreeMap<usize, f64>>> {
-    let mut out = vec![BTreeMap::new(); graph.nodes.len()];
+    let mut out = vec![BTreeMap::<usize, f64>::new(); graph.nodes.len()];
     for (u, v, e) in graph.iter_edges() {
         let weight = match e.attributes.get("weight") {
             Some(raw) if safe => crate::export_obsidian::valid_canvas_weight(raw),
@@ -210,9 +213,17 @@ fn weights(graph: &Graph, safe: bool) -> Result<Vec<BTreeMap<usize, f64>>> {
         if !weight.is_finite() {
             return Err("SVG edge weight must be finite".into());
         }
-        *out[u].entry(v).or_default() += weight;
+        let entry = out[u].entry(v).or_insert(0.0);
+        *entry += weight;
+        if !entry.is_finite() {
+            return Err("SVG summed edge weight overflowed to non-finite".into());
+        }
         if !graph.directed && u != v {
-            *out[v].entry(u).or_default() += weight
+            let rev = out[v].entry(u).or_insert(0.0);
+            *rev += weight;
+            if !rev.is_finite() {
+                return Err("SVG summed edge weight overflowed to non-finite".into());
+            }
         }
     }
     Ok(out)
@@ -270,6 +281,9 @@ fn spring_layout_with(graph: &Graph, safe: bool) -> Result<Vec<[f64; 2]>> {
                 break;
             }
         }
+        if pos.iter().any(|p| !p[0].is_finite() || !p[1].is_finite()) {
+            return Err("SVG layout failed to produce finite positions".into());
+        }
     } else {
         let symmetric = energy_weights(&w);
         let components = components(&symmetric);
@@ -303,11 +317,17 @@ fn spring_layout_with(graph: &Graph, safe: bool) -> Result<Vec<[f64; 2]>> {
         .flat_map(|p| p.iter())
         .map(|v| v.abs())
         .fold(0.0, f64::max);
+    if !scale.is_finite() {
+        return Err("SVG layout scale is not finite".into());
+    }
     if scale > 0.0 {
         for p in &mut pos {
             p[0] /= scale;
             p[1] /= scale
         }
+    }
+    if pos.iter().any(|p| !p[0].is_finite() || !p[1].is_finite()) {
+        return Err("SVG layout failed to produce finite positions".into());
     }
     Ok(pos)
 }
@@ -527,4 +547,26 @@ pub fn to_svg(
     }
     svg.push_str("</svg>\n");
     paths::write_output_text(output, &svg).map_err(crate::Error::from)
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+
+    /// A graph of more than 5,000 nodes gets a picture too. The weight that
+    /// is no number ends the call before the long calculation.
+    #[test]
+    fn a_large_graph_is_not_refused() {
+        let mut graph = Graph::new(false, false);
+        for i in 0..5001 {
+            graph
+                .add_node(json!(i), crate::record::Attributes::new())
+                .unwrap();
+        }
+        let mut heavy = crate::record::Attributes::new();
+        heavy.insert("weight".into(), json!("heavy"));
+        graph.add_edge(json!(0), json!(1), None, heavy).unwrap();
+        let error = spring_layout(&graph).unwrap_err().to_string();
+        assert!(error.contains("must be numeric"), "{error}");
+    }
 }

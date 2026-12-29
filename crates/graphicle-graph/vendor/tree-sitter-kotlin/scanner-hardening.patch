@@ -1,0 +1,148 @@
+--- a/src/scanner.c
++++ b/src/scanner.c
+@@ -1,5 +1,6 @@
+ #include "tree_sitter/parser.h"
+ 
++#include <limits.h>
+ #include <string.h>
+ #include <wctype.h>
+ 
+@@ -61,15 +62,35 @@ static bool scan_words(TSLexer *lexer, const char words[MAX_WORDS][MAX_WORD_SIZE
+     return false;
+ }
+ 
+-void *tree_sitter_kotlin_external_scanner_create() { return NULL; }
++#define KOTLIN_EOF_FAIL_BUDGET 8
+ 
+-void tree_sitter_kotlin_external_scanner_destroy(void *payload) {}
++typedef struct {
++    bool no_block_comment_close;
++    unsigned eof_fail_count;
++} KotlinScanner;
+ 
+-unsigned tree_sitter_kotlin_external_scanner_serialize(void *payload, char *buffer) { return 0; }
++void *tree_sitter_kotlin_external_scanner_create() {
++    return calloc(1, sizeof(KotlinScanner));
++}
++
++void tree_sitter_kotlin_external_scanner_destroy(void *payload) {
++    free(payload);
++}
++
++unsigned tree_sitter_kotlin_external_scanner_serialize(void *payload, char *buffer) {
++    (void)payload;
++    (void)buffer;
++    return 0;
++}
+ 
+-void tree_sitter_kotlin_external_scanner_deserialize(void *payload, const char *buffer, unsigned length) {}
++void tree_sitter_kotlin_external_scanner_deserialize(void *payload, const char *buffer, unsigned length) {
++    (void)payload;
++    (void)buffer;
++    (void)length;
++}
+ 
+ bool tree_sitter_kotlin_external_scanner_scan(void *payload, TSLexer *lexer, const bool *valid_symbols) {
++    KotlinScanner *state = (KotlinScanner *)payload;
+     if (valid_symbols[MULTILINE_STRING_CONTENT]) {
+         bool did_advance = false;
+         lexer->result_symbol = MULTILINE_STRING_CONTENT;
+@@ -249,7 +270,7 @@ bool tree_sitter_kotlin_external_scanner_scan(void *payload, TSLexer *lexer, con
+                     }
+                 }
+ 
+-                uint8_t index = -1;
++                uint8_t index = UINT8_MAX;
+                 bool res = scan_words(
+                     lexer,
+                     (const char[16][16]){"else", "in", "instanceof", "get", "set", "constructor", "by", "as", "where"},
+@@ -314,10 +335,10 @@ bool tree_sitter_kotlin_external_scanner_scan(void *payload, TSLexer *lexer, con
+                 return true;
+             case '@':
+                 if (valid_symbols[CONSTRUCTOR]) {
+-                    while (!iswspace(lexer->lookahead)) {
++                    while (!iswspace(lexer->lookahead) && !lexer->eof(lexer)) {
+                         skip(lexer);
+                     }
+-                    while (iswspace(lexer->lookahead)) {
++                    while (iswspace(lexer->lookahead) && !lexer->eof(lexer)) {
+                         skip(lexer);
+                     }
+                     char ctor[12] = "constructor";
+@@ -331,7 +352,8 @@ bool tree_sitter_kotlin_external_scanner_scan(void *payload, TSLexer *lexer, con
+                 }
+                 if (valid_symbols[GET] || valid_symbols[SET]) {
+                     bool saw_paren = false;
+-                    while ((saw_paren ? lexer->lookahead != '\n' : !iswspace(lexer->lookahead))) {
++                    while ((saw_paren ? lexer->lookahead != '\n' : !iswspace(lexer->lookahead)) &&
++                           !lexer->eof(lexer)) {
+                         skip(lexer);
+                         if (lexer->lookahead == '(') {
+                             saw_paren = true;
+@@ -340,7 +362,7 @@ bool tree_sitter_kotlin_external_scanner_scan(void *payload, TSLexer *lexer, con
+                             saw_paren = false;
+                         }
+                     }
+-                    while (iswspace(lexer->lookahead)) {
++                    while (iswspace(lexer->lookahead) && !lexer->eof(lexer)) {
+                         skip(lexer);
+                     }
+                     if (lexer->lookahead == '/') {
+@@ -418,11 +440,32 @@ comment:
+         }
+         advance(lexer);
+ 
++        if (state != NULL &&
++            (state->no_block_comment_close || state->eof_fail_count >= KOTLIN_EOF_FAIL_BUDGET)) {
++            return false;
++        }
++
+         bool after_star = false;
++        bool saw_close = false;
+         unsigned nesting_depth = 1;
+         for (;;) {
++            if (lexer->eof(lexer)) {
++                if (state != NULL) {
++                    if (!saw_close) {
++                        state->no_block_comment_close = true;
++                    }
++                    state->eof_fail_count++;
++                }
++                return false;
++            }
+             switch (lexer->lookahead) {
+                 case '\0':
++                    if (state != NULL) {
++                        if (!saw_close) {
++                            state->no_block_comment_close = true;
++                        }
++                        state->eof_fail_count++;
++                    }
+                     return false;
+                 case '*':
+                     advance(lexer);
+@@ -432,8 +475,13 @@ comment:
+                     if (after_star) {
+                         advance(lexer);
+                         after_star = false;
++                        saw_close = true;
+                         nesting_depth--;
+                         if (nesting_depth == 0) {
++                            if (state != NULL) {
++                                state->no_block_comment_close = false;
++                                state->eof_fail_count = 0;
++                            }
+                             lexer->result_symbol = BLOCK_COMMENT;
+                             lexer->mark_end(lexer);
+                             return true;
+@@ -442,7 +490,9 @@ comment:
+                         advance(lexer);
+                         after_star = false;
+                         if (lexer->lookahead == '*') {
+-                            nesting_depth++;
++                            if (nesting_depth < UINT_MAX) {
++                                nesting_depth++;
++                            }
+                             advance(lexer);
+                         }
+                     }

@@ -181,10 +181,12 @@ pub fn hooks_dir(root: &Path) -> Result<PathBuf> {
             // other git failure and falls back to `.git/hooks`.
             if let Ok(path) = path.as_ref()
                 && hooks_path_allowed(root, path)
+                && !crate::fsutil::is_link(path)
+                && fs::create_dir_all(path).is_ok()
+                && fs::symlink_metadata(path)
+                    .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
             {
-                if fs::create_dir_all(path).is_ok() {
-                    return Ok(path.clone());
-                }
+                return Ok(path.clone());
             } else {
                 match &path {
                     Ok(path) => eprintln!(
@@ -198,7 +200,10 @@ pub fn hooks_dir(root: &Path) -> Result<PathBuf> {
                 }
                 if let Some(default) = builtin_hooks_dir(root)
                     && let Ok(default) = hooks_folder_on(home, &default)
+                    && !crate::fsutil::is_link(&default)
                     && fs::create_dir_all(&default).is_ok()
+                    && fs::symlink_metadata(&default)
+                        .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
                 {
                     return Ok(default);
                 }
@@ -206,6 +211,9 @@ pub fn hooks_dir(root: &Path) -> Result<PathBuf> {
         }
     }
     let path = hooks_folder_on(home, &root.join(".git/hooks"))?;
+    if crate::fsutil::is_link(&path) {
+        return Err(format!("git hooks directory {} is a symbolic link", path.display()).into());
+    }
     fs::create_dir_all(&path).map_err(crate::Error::from)?;
     Ok(path)
 }
@@ -308,7 +316,10 @@ fn hook_leaves_repository(dir: &Path, path: &Path) -> Option<PathBuf> {
                     .then_some(folder)
             }
         })
-        .or_else(|| dir.parent())
+        .or_else(|| {
+            dir.parent()
+                .filter(|p| p.join("HEAD").is_file() && p.join("objects").is_dir())
+        })
         .unwrap_or(&dir);
     let real = crate::fsutil::resolve_missing(path).unwrap_or_else(|_| path.to_path_buf());
     (!real.starts_with(own) || real == path).then_some(real)
@@ -338,8 +349,13 @@ pub fn install_hook(
     if let Some(real) = hook_leaves_repository(dir, &path) {
         return Ok(left_alone(&path, &real));
     }
-    if path.exists() {
-        let content = read_hook(&path)?;
+    let linked = crate::fsutil::is_link(&path);
+    if fs::symlink_metadata(&path).is_ok() {
+        let content = if linked {
+            read_hook(&path)?
+        } else {
+            read_regular(&path)?
+        };
         if content.contains(marker) {
             if !end.is_empty()
                 && let (Some(a), Some(b)) = (content.find(marker), content.find(end))
@@ -354,7 +370,11 @@ pub fn install_hook(
                 if updated == content {
                     return Ok(format!("already installed at {}", path.display()));
                 }
-                write(&path, &updated)?;
+                if linked {
+                    write(&path, &updated)?;
+                } else {
+                    write_regular(&path, &updated)?;
+                }
                 return Ok(format!(
                     "updated existing {name} hook at {}",
                     path.display()
@@ -362,17 +382,23 @@ pub fn install_hook(
             }
             return Ok(format!("already installed at {}", path.display()));
         }
-        write(&path, &format!("{}\n\n{script}", content.trim_end()))?;
+        let appended = format!("{}\n\n{script}", content.trim_end());
+        if linked {
+            write(&path, &appended)?;
+        } else {
+            write_regular(&path, &appended)?;
+        }
         return Ok(format!(
             "appended to existing {name} hook at {}",
             path.display()
         ));
     }
-    write(&path, &format!("#!/bin/sh\n{script}"))?;
+    write_regular(&path, &format!("#!/bin/sh\n{script}"))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755))
+        let file = crate::fsutil::open_no_follow(&path).map_err(crate::Error::from)?;
+        file.set_permissions(fs::Permissions::from_mode(0o755))
             .map_err(crate::Error::from)?;
     }
     Ok(format!("installed at {}", path.display()))
@@ -388,10 +414,15 @@ pub fn uninstall_hook(dir: &Path, name: &str, marker: &str, end: &str) -> Result
     if let Some(real) = hook_leaves_repository(dir, &path) {
         return Ok(left_alone(&path, &real));
     }
-    if !path.exists() {
+    if fs::symlink_metadata(&path).is_err() {
         return Ok(format!("no {name} hook found - nothing to remove."));
     }
-    let content = read_hook(&path)?;
+    let linked = crate::fsutil::is_link(&path);
+    let content = if linked {
+        read_hook(&path)?
+    } else {
+        read_regular(&path)?
+    };
     if !content.contains(marker) {
         return Ok(format!(
             "graphicle hook not found in {name} - nothing to remove."
@@ -408,7 +439,12 @@ pub fn uninstall_hook(dir: &Path, name: &str, marker: &str, end: &str) -> Result
         fs::remove_file(path.clone()).map_err(crate::Error::from)?;
         Ok(format!("removed {name} hook at {}", path.display()))
     } else {
-        write(&path, &format!("{text}\n"))?;
+        let rewritten = format!("{text}\n");
+        if linked {
+            write(&path, &rewritten)?;
+        } else {
+            write_regular(&path, &rewritten)?;
+        }
         Ok(format!(
             "graphicle removed from {name} at {} (other hook content preserved)",
             path.display()

@@ -892,6 +892,97 @@ fn integrity(before: &str) -> bool {
 /// and a line it cannot finish comes back redacted whole; longer lines (a
 /// large tool output on one line) keep the rules above only.
 const NET_LINE_MAX: usize = 32 * 1024;
+const NET_OVERLAP: usize = 2048;
+const NET_STEP_BACK: usize = 2048;
+
+fn ends_with_auth_prefix(prefix: &str) -> bool {
+    let trimmed = prefix.trim_end_matches([' ', '\t']);
+    let word = trimmed
+        .rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_')
+        .next()
+        .unwrap_or("");
+    matches!(
+        word.to_ascii_lowercase().as_str(),
+        "bearer" | "basic" | "token" | "apikey" | "api-key" | "api_key"
+    )
+}
+
+fn push_long_line(line: &str, out: &mut String) {
+    let mut pos = 0;
+    let len = line.len();
+    while pos < len {
+        if len - pos <= NET_LINE_MAX {
+            if NET_HINT.is_match(&line[pos..]) {
+                out.push_str(&graphicle::security::redact_secrets(&line[pos..]));
+            } else {
+                out.push_str(&line[pos..]);
+            }
+            break;
+        }
+        let max_end = line.floor_char_boundary(pos + NET_LINE_MAX);
+        let min_end = line.ceil_char_boundary(pos + NET_LINE_MAX / 2);
+        let safe_ws = line[min_end..max_end]
+            .rmatch_indices([' ', '\t'])
+            .find_map(|(rel, ch)| {
+                let abs = min_end + rel;
+                if !ends_with_auth_prefix(&line[pos..abs]) {
+                    Some(abs + ch.len())
+                } else {
+                    None
+                }
+            });
+        if let Some(split) = safe_ws {
+            if NET_HINT.is_match(&line[pos..split]) {
+                out.push_str(&graphicle::security::redact_secrets(&line[pos..split]));
+            } else {
+                out.push_str(&line[pos..split]);
+            }
+            pos = split;
+            continue;
+        }
+
+        let mut end = max_end;
+        let mut handled = false;
+        while end >= min_end {
+            let window = &line[pos..end];
+            let redacted = if NET_HINT.is_match(window) {
+                graphicle::security::redact_secrets(window)
+            } else {
+                window.to_string()
+            };
+            let tail_start = window.floor_char_boundary(window.len().saturating_sub(NET_OVERLAP));
+            let tail = &window[tail_start..];
+            if !tail.is_empty() && redacted.ends_with(tail) {
+                let prefix_len = redacted.len() - tail.len();
+                out.push_str(&redacted[..prefix_len]);
+                pos += tail_start;
+                handled = true;
+                break;
+            }
+            if end == min_end {
+                break;
+            }
+            end = line
+                .floor_char_boundary(end.saturating_sub(NET_STEP_BACK))
+                .max(min_end);
+        }
+        if handled {
+            continue;
+        }
+
+        let json_split = line[min_end..max_end]
+            .rmatch_indices([',', '}', ']', '{', '[', '"', '\''])
+            .next()
+            .map(|(rel, ch)| min_end + rel + ch.len())
+            .unwrap_or(max_end);
+        if NET_HINT.is_match(&line[pos..json_split]) {
+            out.push_str(&graphicle::security::redact_secrets(&line[pos..json_split]));
+        } else {
+            out.push_str(&line[pos..json_split]);
+        }
+        pos = json_split;
+    }
+}
 
 /// What every shape of the code graph's rule holds. Its engine is slow (two
 /// seconds a megabyte), so a line without any of these is not given to it; a
@@ -904,17 +995,21 @@ static NET_HINT: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 
-/// [`graphicle::security::redact_secrets`] on each line up to
-/// [`NET_LINE_MAX`] bytes. A JSON-escaped line break (`\\n`) ends a line
-/// too, so a line of serialized tool input is searched line by line as its
-/// text is (and a cut-off key header there hides one line, not the rest).
+/// [`graphicle::security::redact_secrets`] on each line, scanning lines longer
+/// than [`NET_LINE_MAX`] in bounded overlapping windows so long single-line
+/// JSON payloads never bypass secret redaction. A JSON-escaped line break
+/// (`\\n`) ends a line too, so a line of serialized tool input is searched
+/// line by line as its text is (and a cut-off key header there hides one
+/// line, not the rest).
 fn net(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut push = |line: &str| {
-        if line.len() <= NET_LINE_MAX && NET_HINT.is_match(line) {
+        if !NET_HINT.is_match(line) {
+            out.push_str(line);
+        } else if line.len() <= NET_LINE_MAX {
             out.push_str(&graphicle::security::redact_secrets(line));
         } else {
-            out.push_str(line);
+            push_long_line(line, &mut out);
         }
     };
     let bytes = text.as_bytes();
@@ -2942,5 +3037,22 @@ mod tests {
             assert_ne!(whole, line, "no shape of the rule: {secret}");
             assert_eq!(net(&line), whole);
         }
+    }
+
+    #[test]
+    fn redacts_secrets_in_single_line_json_longer_than_32_kib() {
+        let stripe = ["sk_live_", "51AbCdEfGhIjKlMnOpQrStUvWx"].concat();
+        let bearer_tok = ["AbCdEfGhIjKlMnOp", "QrStUvWxYz12"].concat();
+        let dsn = "postgres://appuser:sup/erSecretPwd@db.example.com:5432/prod";
+        let pad = "a".repeat(32 * 1024 - 16);
+        let json_line = format!(
+            r#"{{"pad":"{pad}","boundary_tok":"Bearer {bearer_tok}","stripe":"{stripe}","dsn":"{dsn}"}}"#
+        );
+        assert!(json_line.len() > NET_LINE_MAX);
+        let out = masked(&json_line);
+        assert!(!out.contains(&stripe), "{out}");
+        assert!(!out.contains(&bearer_tok), "{out}");
+        assert!(!out.contains("sup/erSecretPwd"), "{out}");
+        assert!(out.contains(r#""pad":"#), "{out}");
     }
 }

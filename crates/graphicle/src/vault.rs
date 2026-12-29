@@ -15,6 +15,32 @@ use rand::{RngCore, rngs::OsRng};
 use serde_json::{Value, json};
 use std::io::{Read, Write};
 
+const MAX_WORKSPACE_SECRETS: i64 = 256;
+
+struct ZeroizingKey([u8; 32]);
+
+impl Drop for ZeroizingKey {
+    fn drop(&mut self) {
+        for byte in &mut self.0 {
+            // SAFETY: `byte` is a valid, aligned mutable reference to element memory in `self.0`.
+            unsafe { std::ptr::write_volatile(byte, 0) };
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+struct ZeroizingBytes(Vec<u8>);
+
+impl Drop for ZeroizingBytes {
+    fn drop(&mut self) {
+        for byte in &mut self.0 {
+            // SAFETY: `byte` is a valid, aligned mutable reference to element memory in `self.0`.
+            unsafe { std::ptr::write_volatile(byte, 0) };
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 fn local_vault_key(path: &std::path::Path) -> Result<Option<[u8; 32]>> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
@@ -39,9 +65,9 @@ fn local_vault_key(path: &std::path::Path) -> Result<Option<[u8; 32]>> {
             return Err(Error::bad("Vault key permissions must be owner-only"));
         }
     }
-    let mut key = [0u8; 32];
-    file.read_exact(&mut key)?;
-    Ok(Some(key))
+    let mut key = ZeroizingKey([0u8; 32]);
+    file.read_exact(&mut key.0)?;
+    Ok(Some(key.0))
 }
 
 impl Store {
@@ -55,12 +81,12 @@ impl Store {
             return Ok(key);
         }
         let mut temporary = tempfile::NamedTempFile::new_in(&*self.directory)?;
-        let mut new_key = [0u8; 32];
-        OsRng.fill_bytes(&mut new_key);
-        temporary.write_all(&new_key)?;
+        let mut new_key = ZeroizingKey([0u8; 32]);
+        OsRng.fill_bytes(&mut new_key.0);
+        temporary.write_all(&new_key.0)?;
         temporary.as_file().sync_all()?;
         match temporary.persist_noclobber(&path) {
-            Ok(_) => Ok(new_key),
+            Ok(_) => Ok(new_key.0),
             Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {
                 local_vault_key(&path)?
                     .ok_or_else(|| Error::from(std::io::Error::from(std::io::ErrorKind::NotFound)))
@@ -69,13 +95,30 @@ impl Store {
         }
     }
     pub fn save_secret(&self, workspace: &str, name: &str, value: &str) -> Result<String> {
+        let counted = !name.starts_with("oauth-verifier:") && !name.starts_with("oauth-config:");
+        self.seal_secret(workspace, name, value, counted)
+    }
+    /// [`Store::save_secret`] for a value that takes the place of a stored
+    /// one, which its caller deletes next: the workspace's credential limit
+    /// does not apply. The provider has issued the new token by now, and may
+    /// have ended the old one, so refusing it would lose the connection.
+    pub(crate) fn renew_secret(&self, workspace: &str, name: &str, value: &str) -> Result<String> {
+        self.seal_secret(workspace, name, value, false)
+    }
+    fn seal_secret(
+        &self,
+        workspace: &str,
+        name: &str,
+        value: &str,
+        counted: bool,
+    ) -> Result<String> {
         if value.is_empty() || value.len() > 32768 {
             return Err(Error::bad("Credential must contain 1–32768 bytes"));
         }
         let identifier = id();
-        let key = self.vault_key()?;
+        let key = ZeroizingKey(self.vault_key()?);
         let cipher =
-            Aes256Gcm::new_from_slice(&key).map_err(|_| Error::bad("Vault key invalid"))?;
+            Aes256Gcm::new_from_slice(&key.0).map_err(|_| Error::bad("Vault key invalid"))?;
         let mut nonce = [0u8; 12];
         OsRng.fill_bytes(&mut nonce);
         // Frozen AEAD associated data: stored credentials are sealed with it, so
@@ -91,6 +134,16 @@ impl Store {
             )
             .map_err(|_| Error::bad("Credential encryption failed"))?;
         self.transaction(|db| {
+            if counted {
+                let count: i64 = db.query_row(
+                    "SELECT COUNT(*) FROM am_secrets WHERE workspace_id=? AND name NOT LIKE 'oauth-verifier:%' AND name NOT LIKE 'oauth-config:%'",
+                    [workspace],
+                    |r| r.get(0),
+                )?;
+                if count >= MAX_WORKSPACE_SECRETS {
+                    return Err(Error::bad("Workspace credential limit reached"));
+                }
+            }
             db.execute(
                 "INSERT INTO am_secrets VALUES(?,?,?,?,?,?)",
                 params![
@@ -121,32 +174,122 @@ impl Store {
         if nonce.len() != 12 {
             return Err(Error::bad("Credential integrity check failed"));
         }
-        let cipher = Aes256Gcm::new_from_slice(&self.vault_key()?)
-            .map_err(|_| Error::bad("Vault key invalid"))?;
+        let key = ZeroizingKey(self.vault_key()?);
+        let cipher =
+            Aes256Gcm::new_from_slice(&key.0).map_err(|_| Error::bad("Vault key invalid"))?;
         // Frozen AEAD associated data: the value the credential was sealed with
         // above; changing it makes stored credentials undecryptable.
         let aad = format!("Graphicle/v1/{workspace}/{identifier}/{name}");
-        let plain = cipher
-            .decrypt(
+        let plain = ZeroizingBytes(
+            cipher
+                .decrypt(
+                    Nonce::from_slice(&nonce),
+                    Payload {
+                        msg: &bytes,
+                        aad: aad.as_bytes(),
+                    },
+                )
+                .map_err(|_| Error::bad("Credential integrity check failed"))?,
+        );
+        std::str::from_utf8(&plain.0)
+            .map(|text| text.to_owned())
+            .map_err(|_| Error::bad("Credential encoding invalid"))
+    }
+    pub(crate) fn upsert_named_secret_in_tx(
+        &self,
+        db: &crate::db::Connection,
+        workspace: &str,
+        name: &str,
+        value: &str,
+    ) -> Result<()> {
+        if value.is_empty() || value.len() > 32768 {
+            return Err(Error::bad("Configuration exceeds secret limits"));
+        }
+        let identifier = id();
+        let key = ZeroizingKey(self.vault_key()?);
+        let cipher =
+            Aes256Gcm::new_from_slice(&key.0).map_err(|_| Error::bad("Vault key invalid"))?;
+        let mut nonce = [0u8; 12];
+        OsRng.fill_bytes(&mut nonce);
+        let aad = format!("Graphicle/v1/{workspace}/{identifier}/{name}");
+        let ciphertext = cipher
+            .encrypt(
                 Nonce::from_slice(&nonce),
                 Payload {
-                    msg: &bytes,
+                    msg: value.as_bytes(),
                     aad: aad.as_bytes(),
                 },
             )
-            .map_err(|_| Error::bad("Credential integrity check failed"))?;
-        String::from_utf8(plain).map_err(|_| Error::bad("Credential encoding invalid"))
+            .map_err(|_| Error::bad("Credential encryption failed"))?;
+        db.execute(
+            "DELETE FROM am_secrets WHERE workspace_id=? AND name=?",
+            params![workspace, name],
+        )?;
+        db.execute(
+            "INSERT INTO am_secrets VALUES(?,?,?,?,?,?)",
+            params![
+                identifier,
+                workspace,
+                name,
+                ciphertext,
+                nonce.as_slice(),
+                now()
+            ],
+        )?;
+        Ok(())
+    }
+    pub(crate) fn list_named_secrets(
+        &self,
+        db: &crate::db::Connection,
+        workspace: &str,
+        prefix: &str,
+    ) -> Result<Vec<(String, String)>> {
+        let key = ZeroizingKey(self.vault_key()?);
+        let cipher =
+            Aes256Gcm::new_from_slice(&key.0).map_err(|_| Error::bad("Vault key invalid"))?;
+        let pattern = format!("{prefix}%");
+        let mut stmt = db.prepare(
+            "SELECT id,name,ciphertext,nonce FROM am_secrets WHERE workspace_id=? AND name LIKE ? ORDER BY name",
+        )?;
+        let mut rows = stmt.query(params![workspace, pattern])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            let identifier: String = row.get(0)?;
+            let name: String = row.get(1)?;
+            let bytes: Vec<u8> = row.get(2)?;
+            let nonce: Vec<u8> = row.get(3)?;
+            if nonce.len() != 12 {
+                return Err(Error::bad("Credential integrity check failed"));
+            }
+            let aad = format!("Graphicle/v1/{workspace}/{identifier}/{name}");
+            let plain = ZeroizingBytes(
+                cipher
+                    .decrypt(
+                        Nonce::from_slice(&nonce),
+                        Payload {
+                            msg: &bytes,
+                            aad: aad.as_bytes(),
+                        },
+                    )
+                    .map_err(|_| Error::bad("Credential integrity check failed"))?,
+            );
+            let text = std::str::from_utf8(&plain.0)
+                .map(|t| t.to_owned())
+                .map_err(|_| Error::bad("Credential encoding invalid"))?;
+            out.push((name, text));
+        }
+        Ok(out)
     }
     pub fn put_credential(&self, workspace: &str, token: &str, args: &Value) -> Result<Value> {
-        self.authorized(workspace, token, "admin", |_, _| Ok(()))?;
-        let identifier = self.save_secret(
-            workspace,
-            string(args, "name", 100)?,
-            string(args, "value", 32768)?,
-        )?;
+        self.authorized_read(workspace, token, "admin", |_, _| Ok(()))?;
+        let name = string(args, "name", 100)?;
+        if name.starts_with("oauth-verifier:") || name.starts_with("oauth-config:") {
+            return Err(Error::bad("Reserved credential name prefix"));
+        }
+        let identifier = self.save_secret(workspace, name, string(args, "value", 32768)?)?;
         // Revalidate after writing; a concurrently revoked caller cannot use the result.
         if self
-            .authorized(workspace, token, "admin", |_, _| Ok(()))
+            .authorized_read(workspace, token, "admin", |_, _| Ok(()))
             .is_err()
         {
             self.connect()?
@@ -156,7 +299,7 @@ impl Store {
         Ok(json!({"id":identifier,"credential_ref":format!("secret:{identifier}"),"stored":true}))
     }
     pub fn list_credentials(&self, workspace: &str, token: &str) -> Result<Value> {
-        self.authorized(workspace,token,"admin",|db,_|Ok(json!(crate::store::rows(db,"SELECT id,name,updated_at FROM am_secrets WHERE workspace_id=? AND name NOT LIKE 'oauth-verifier:%' ORDER BY name",[workspace])?)))
+        self.authorized_read(workspace,token,"admin",|db,_|Ok(json!(crate::store::rows(db,"SELECT id,name,updated_at FROM am_secrets WHERE workspace_id=? AND name NOT LIKE 'oauth-verifier:%' AND name NOT LIKE 'oauth-config:%' ORDER BY name",[workspace])?)))
     }
     pub fn remove_credential(&self, workspace: &str, token: &str, args: &Value) -> Result<Value> {
         self.authorized(workspace,token,"admin",|db,_|{

@@ -8,7 +8,7 @@ use crate::{
     string,
 };
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 fn point(identity: &str) -> String {
     let h = graphicle_memory::text::sha256(identity.as_bytes());
     format!(
@@ -21,12 +21,12 @@ fn point(identity: &str) -> String {
     )
 }
 pub fn configure(store: &Store, workspace: &str, token: &str, args: &Value) -> Result<Value> {
-    store.authorized(workspace, token, "admin", |db, p| {
+    store.authorized_read(workspace, token, "admin", |db, p| {
         repo(db, p, string(args, "repository_id", 100)?)?;
         Ok(())
     })?;
     let endpoint = string(args, "endpoint", 2000)?;
-    model::checked_url(endpoint)?;
+    model::checked_url_for(endpoint, model::is_hosted())?;
     let reference = args["credential_ref"].as_str();
     if let Some(r) = reference {
         store.resolve_credential(workspace, r)?;
@@ -50,15 +50,15 @@ async fn request(
     path: &str,
     body: Option<Value>,
 ) -> Result<Value> {
-    let mut request = client.request(
-        method,
-        format!(
-            "{}/collections/{}{}",
-            s(config, "endpoint").trim_end_matches('/'),
-            s(config, "collection"),
-            path
-        ),
+    let target = format!(
+        "{}/collections/{}{}",
+        s(config, "endpoint").trim_end_matches('/'),
+        s(config, "collection"),
+        path
     );
+    let client =
+        model::client_for_hosted_or_default(&target, std::time::Duration::from_secs(180), client)?;
+    let mut request = client.request(method, &target);
     if let Some(reference) = config["credential_ref"].as_str() {
         request = request.header("api-key", store.resolve_credential(workspace, reference)?);
     }
@@ -138,6 +138,37 @@ fn readable(namespace: Option<&str>) -> [String; 2] {
     [partition("", None), partition("memory:", namespace)]
 }
 
+fn publish_state_marker(
+    db: &crate::db::Connection,
+    repository: &Value,
+    p: &crate::store::Principal,
+) -> Result<String> {
+    let repo_docs = crate::memory::repository_documents(db, repository, false)?;
+    let conn_docs = crate::memory::connector_documents(db, repository, p)?;
+    let mems = rows(
+        db,
+        "SELECT id,revision,state FROM repo_memories WHERE repository_id=? AND memory_namespace IS NOT DISTINCT FROM ? ORDER BY id",
+        params![s(repository, "id"), p.memory_scope().bind()],
+    )?;
+    let private_reviewed = rows(
+        db,
+        "SELECT id,memory_namespace,revision FROM repo_memories WHERE repository_id=? AND state='reviewed' AND memory_namespace IS NOT NULL ORDER BY memory_namespace,id",
+        [s(repository, "id")],
+    )?;
+    let links = rows(
+        db,
+        "SELECT claim_id,subject_id,object_id FROM am_entity_links WHERE repository_id=? AND memory_namespace IS NOT DISTINCT FROM ? ORDER BY claim_id,subject_id,object_id",
+        params![s(repository, "id"), p.memory_scope().bind()],
+    )?;
+    Ok(crate::digest(&json!({
+        "repo_docs": crate::memory::state(&repo_docs),
+        "conn_docs": crate::memory::state(&conn_docs),
+        "memories": mems,
+        "private_reviewed": private_reviewed,
+        "links": links,
+    })))
+}
+
 pub async fn publish(
     store: &Store,
     client: &reqwest::Client,
@@ -145,10 +176,11 @@ pub async fn publish(
     token: &str,
     args: &Value,
 ) -> Result<Value> {
-    let (config, snapshot, vectors, revision) =
-        store.authorized(workspace, token, "admin", |db, p| {
+    let (config, snapshot, vectors, revision, initial_marker) =
+        store.authorized_read(workspace, token, "admin", |db, p| {
             let r = repo(db, p, string(args, "repository_id", 100)?)?;
             let snapshot = query::snapshot(db, &r, p)?;
+            let initial_marker = publish_state_marker(db, &r, p)?;
             let (candidates, _) = query::candidates(&snapshot)?;
             let valid = candidates
                 .iter()
@@ -192,7 +224,7 @@ pub async fn publish(
             let cfg = config(db, s(&r, "id"))?;
             crate::projection::ready(db, s(&r, "id"), "qdrant", &cfg)?;
             let revision = crate::projection::marker(db, s(&r, "id"), "qdrant", &cfg)?;
-            Ok((cfg, snapshot, vectors, revision))
+            Ok((cfg, snapshot, vectors, revision, initial_marker))
         })?;
     if vectors.is_empty() {
         return Err(Error::bad(
@@ -234,9 +266,11 @@ pub async fn publish(
     let generation = crate::id();
     let model_key = string(args, "model_key", 64)?;
     for batch in vectors.chunks(64) {
-        store.authorized(workspace, token, "admin", |db, p| {
+        store.authorized_read(workspace, token, "admin", |db, p| {
             let r = repo(db, p, scope)?;
-            if query::snapshot(db, &r, p)?.state != snapshot.state || crate::projection::marker(db, scope, "qdrant", &config)? != revision {
+            if publish_state_marker(db, &r, p)? != initial_marker
+                || crate::projection::marker(db, scope, "qdrant", &config)? != revision
+            {
                 return Err(Error::conflict("Sources changed during vector publication"));
             }
             Ok(())
@@ -254,9 +288,10 @@ pub async fn publish(
         )
         .await?;
     }
-    let current = store.authorized(workspace, token, "admin", |db, p| {
+    let current = store.authorized_read(workspace, token, "admin", |db, p| {
         let r = repo(db, p, scope)?;
-        Ok(query::snapshot(db, &r, p)?.state == snapshot.state && crate::projection::marker(db, scope, "qdrant", &config)? == revision)
+        Ok(publish_state_marker(db, &r, p)? == initial_marker
+            && crate::projection::marker(db, scope, "qdrant", &config)? == revision)
     })?;
     if !current {
         return Err(Error::conflict(
@@ -300,18 +335,32 @@ pub async fn ranking(
         .iter()
         .map(|v| (s(v, "identity"), s(v, "source_sha")))
         .collect::<BTreeMap<_, _>>();
-    let ids = candidates
-        .iter()
-        .map(|c| {
-            point(&format!(
-                "{}:{model_key}:{}",
-                job.repository,
-                s(c, "identity")
-            ))
-        })
-        .collect::<BTreeSet<_>>();
-    // Pre-filter on canonical IDs and check the source fingerprint again below.
-    let result=request(&worker.store,&worker.client,&job.workspace,&config,reqwest::Method::POST,"/points/query",Some(json!({"query":vector,"limit":200,"with_payload":true,"filter":{"must":[{"has_id":ids},{"key":"scope","match":{"value":job.repository}},{"key":"model_key","match":{"value":model_key}}]}}))).await?;
+    // Filter by scope, model_key, and partition in Qdrant; verify canonical
+    // authorized candidates on the bounded top-K result below.
+    let result = request(
+        &worker.store,
+        &worker.client,
+        &job.workspace,
+        &config,
+        reqwest::Method::POST,
+        "/points/query",
+        Some(json!({
+            "query": vector,
+            "limit": 200,
+            "with_payload": true,
+            "filter": {
+                "must": [
+                    {"key": "scope", "match": {"value": job.repository}},
+                    {"key": "model_key", "match": {"value": model_key}}
+                ],
+                "should": [
+                    {"key": "partition", "match": {"any": readable}},
+                    {"is_empty": {"key": "partition"}}
+                ]
+            }
+        })),
+    )
+    .await?;
     if result["missing"] == true {
         return Err(Error::bad(
             "Qdrant collection is unavailable; publish the index first",

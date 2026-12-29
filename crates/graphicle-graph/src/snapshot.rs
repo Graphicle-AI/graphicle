@@ -19,11 +19,11 @@
 //! crate source it was written by and is ignored by any other build. Records
 //! are stored in fixed-size chunks that decode in parallel; strings are stored
 //! once and referenced by number.
-use crate::{Result, graph::Graph, record::Field, serve_search::SearchIndex};
+use crate::{Result, fsutil, graph::Graph, record::Field, serve_search::SearchIndex};
 use serde_json::{Map, Number, Value};
 use std::{
     fs,
-    io::Write,
+    io::{Read, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicUsize, Ordering},
     time::Instant,
@@ -88,20 +88,29 @@ pub(crate) fn timing() -> bool {
     std::env::var_os("GRAPHICLE_QUERY_TIMING").is_some()
 }
 
-/// `<graph dir>/cache/query/<file>.<variant>.snap`, when the cache dir exists.
+fn real_local_dir(p: &Path) -> bool {
+    fs::symlink_metadata(p).is_ok_and(|m| m.is_dir()) && fsutil::may_use_output(p)
+}
+
+/// `<graph dir>/cache/query/<file>.<variant>.snap`, when the cache dir exists
+/// and neither the cache dir nor `cache/query` is a symlink or remote path.
 pub fn path_for(graph: &Path, variant: Variant) -> Option<PathBuf> {
-    let cache = graph.parent()?.join("cache");
-    // Not through a link to another machine in the output folder, which can
-    // come with the repository (GHSA-g6c9-j4vm-mwq4).
-    if !crate::fsutil::may_use_output(&cache.join("query")) || !cache.is_dir() {
+    let parent = graph.parent()?;
+    let parent = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    let cache = parent.join("cache");
+    if !real_local_dir(parent) || !real_local_dir(&cache) {
+        return None;
+    }
+    let query = cache.join("query");
+    if fs::symlink_metadata(&query).is_ok() && !real_local_dir(&query) {
         return None;
     }
     let name = graph.file_name()?.to_string_lossy();
-    Some(
-        cache
-            .join("query")
-            .join(format!("{name}.{}.snap", variant.name())),
-    )
+    Some(query.join(format!("{name}.{}.snap", variant.name())))
 }
 
 /// Size, modification/change time and file identity of an input file.
@@ -136,6 +145,39 @@ fn header(graph: &Path, variant: Variant) -> std::io::Result<Vec<u8>> {
     Ok(w)
 }
 
+fn max_snapshot_bytes() -> u64 {
+    crate::security::max_graph_file_bytes()
+        .saturating_mul(4)
+        .max(512 * 1024 * 1024)
+}
+
+fn read_matching_snapshot_body(snap: &Path, key: &[u8]) -> Option<Vec<u8>> {
+    let mut file = fsutil::open_no_follow(snap).ok()?;
+    let meta = file.metadata().ok()?;
+    let cap = max_snapshot_bytes();
+    if !meta.is_file() || meta.len() > cap {
+        return None;
+    }
+    let prefix_len = MAGIC.len().checked_add(key.len())?;
+    let mut prefix = vec![0u8; prefix_len];
+    file.read_exact(&mut prefix).ok()?;
+    if &prefix[..MAGIC.len()] != MAGIC.as_slice() || &prefix[MAGIC.len()..] != key {
+        return None;
+    }
+    let remaining_cap = cap.saturating_sub(prefix_len as u64);
+    let mut body = Vec::new();
+    let _ = body.try_reserve_exact(
+        usize::try_from(meta.len().saturating_sub(prefix_len as u64)).unwrap_or(0),
+    );
+    file.take(remaining_cap.saturating_add(1))
+        .read_to_end(&mut body)
+        .ok()?;
+    if body.len() as u64 > remaining_cap {
+        return None;
+    }
+    Some(body)
+}
+
 /// Loads through the snapshot when it is current, otherwise runs `build` and
 /// saves its result. `build` must read nothing but `graph`.
 pub(crate) fn load(
@@ -150,20 +192,14 @@ pub(crate) fn load(
     let Ok(key) = header(graph, variant) else {
         return build();
     };
-    // A link at the name is no snapshot of this build's.
-    if !crate::fsutil::is_link(&snap)
-        && let Ok(bytes) = fs::read(&snap)
-        && let Some(body) = bytes
-            .strip_prefix(MAGIC.as_slice())
-            .and_then(|rest| rest.strip_prefix(key.as_slice()))
-    {
-        match decode(body) {
+    if let Some(body) = read_matching_snapshot_body(&snap, &key) {
+        match decode(&body) {
             Ok(parts) => {
                 if timing() {
                     eprintln!(
                         "[graphicle timing] snapshot load {:.1} ms ({} bytes)",
                         started.elapsed().as_secs_f64() * 1e3,
-                        bytes.len()
+                        MAGIC.len() + key.len() + body.len()
                     );
                 }
                 return Ok(parts);
@@ -193,11 +229,44 @@ pub(crate) fn load(
 }
 
 fn save(path: &Path, key: &[u8], graph: &Graph, index: &SearchIndex) -> std::io::Result<()> {
-    let bytes = encode(key, graph, index);
     let dir = path
         .parent()
         .ok_or_else(|| std::io::Error::other("snapshot path has no parent"))?;
-    fs::create_dir_all(dir)?;
+    let cache = dir
+        .parent()
+        .ok_or_else(|| std::io::Error::other("snapshot dir has no parent"))?;
+    if !real_local_dir(cache) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "refusing symlinked or remote snapshot cache directory",
+        ));
+    }
+    match fs::symlink_metadata(dir) {
+        Ok(_) if !real_local_dir(dir) => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "refusing symlinked or remote snapshot query directory",
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir(dir)?;
+            if !real_local_dir(dir) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "refusing symlinked or remote snapshot query directory",
+                ));
+            }
+        }
+        Err(e) => return Err(e),
+    }
+    if fsutil::is_link(path) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "refusing symlinked snapshot path",
+        ));
+    }
+    let bytes = encode(key, graph, index);
     let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
     tmp.write_all(&bytes)?;
     tmp.flush()?;
@@ -239,6 +308,16 @@ pub(crate) fn encode(key: &[u8], graph: &Graph, index: &SearchIndex) -> Vec<u8> 
 /// `key`, in this build only.
 pub fn to_bytes(key: &[u8], graph: &Graph, index: &SearchIndex) -> Vec<u8> {
     encode(&caller_key(key), graph, index)
+}
+
+/// Whether a [`to_bytes`] snapshot (or its leading header bytes) carries `key`
+/// from this build, without decoding the body.
+pub fn has_key(bytes: &[u8], key: &[u8]) -> bool {
+    let key = caller_key(key);
+    bytes
+        .strip_prefix(MAGIC.as_slice())
+        .and_then(|rest| rest.strip_prefix(key.as_slice()))
+        .is_some()
 }
 
 /// The graph and index of a [`to_bytes`] snapshot written with `key` by this
@@ -417,6 +496,8 @@ pub(crate) struct Decoder<'a> {
     next: usize,
     strings: Vec<&'a str>,
     keys: Vec<Field>,
+    decoded_bytes: AtomicUsize,
+    decoded_limit: usize,
 }
 impl<'a> Decoder<'a> {
     fn new(body: &'a [u8]) -> Result<Self> {
@@ -425,6 +506,8 @@ impl<'a> Decoder<'a> {
             pos: 0,
             strings: &[],
             keys: &[],
+            budget: None,
+            local_used: 0,
         };
         let strings = read_table(&mut r)?;
         let keys = read_table(&mut r)?
@@ -443,11 +526,14 @@ impl<'a> Decoder<'a> {
         if r.pos != body.len() {
             return Err(corrupt("trailing bytes"));
         }
+        let decoded_limit = body.len().saturating_mul(32).max(4 * 1024 * 1024);
         Ok(Self {
             chunks,
             next: 0,
             strings,
             keys,
+            decoded_bytes: AtomicUsize::new(0),
+            decoded_limit,
         })
     }
     /// Decodes the next chunk with `f`, which must consume all of it.
@@ -465,8 +551,11 @@ impl<'a> Decoder<'a> {
             pos: 0,
             strings: &self.strings,
             keys: &self.keys,
+            budget: Some((&self.decoded_bytes, self.decoded_limit)),
+            local_used: 0,
         };
         let out = f(&mut r)?;
+        r.flush_budget()?;
         if r.pos != buf.len() {
             return Err(corrupt("chunk length"));
         }
@@ -484,15 +573,24 @@ impl<'a> Decoder<'a> {
             .filter(|end| *end <= self.chunks.len())
             .ok_or_else(|| corrupt("missing chunk"))?;
         self.next = end;
-        let (chunks, strings, keys) = (&self.chunks[start..end], &self.strings, &self.keys);
+        let (chunks, strings, keys, budget_ref, budget_limit) = (
+            &self.chunks[start..end],
+            &self.strings,
+            &self.keys,
+            &self.decoded_bytes,
+            self.decoded_limit,
+        );
         let decode = |i: usize| -> Result<T> {
             let mut r = Reader {
                 buf: chunks[i],
                 pos: 0,
                 strings,
                 keys,
+                budget: Some((budget_ref, budget_limit)),
+                local_used: 0,
             };
             let out = f(&mut r, i)?;
+            r.flush_budget()?;
             if r.pos != chunks[i].len() {
                 return Err(corrupt("chunk length"));
             }
@@ -505,7 +603,7 @@ impl<'a> Decoder<'a> {
             return (0..count).map(decode).collect();
         }
         let next = AtomicUsize::new(0);
-        let mut slots = std::thread::scope(|scope| {
+        let mut slots = std::thread::scope(|scope| -> Result<Vec<(usize, Result<T>)>> {
             let handles = (0..workers)
                 .map(|_| {
                     scope.spawn(|| {
@@ -520,11 +618,15 @@ impl<'a> Decoder<'a> {
                     })
                 })
                 .collect::<Vec<_>>();
-            handles
-                .into_iter()
-                .flat_map(|h| h.join().expect("snapshot decoder panicked"))
-                .collect::<Vec<_>>()
-        });
+            let mut out = Vec::with_capacity(count);
+            for handle in handles {
+                let batch = handle
+                    .join()
+                    .map_err(|_| corrupt("snapshot decoder panicked"))?;
+                out.extend(batch);
+            }
+            Ok(out)
+        })?;
         slots.sort_unstable_by_key(|(i, _)| *i);
         slots.into_iter().map(|(_, r)| r).collect()
     }
@@ -537,8 +639,39 @@ pub(crate) struct Reader<'s, 'a> {
     pos: usize,
     strings: &'s [&'a str],
     keys: &'s [Field],
+    budget: Option<(&'s AtomicUsize, usize)>,
+    local_used: usize,
 }
 impl<'a> Reader<'_, 'a> {
+    fn charge(&mut self, bytes: usize) -> Result<()> {
+        let Some((total, limit)) = self.budget else {
+            return Ok(());
+        };
+        self.local_used = self
+            .local_used
+            .checked_add(bytes)
+            .ok_or_else(|| corrupt("decoded byte budget"))?;
+        if self.local_used >= 4096 {
+            let delta = std::mem::take(&mut self.local_used);
+            let prev = total.fetch_add(delta, Ordering::Relaxed);
+            if prev.checked_add(delta).is_none_or(|sum| sum > limit) {
+                return Err(corrupt("decoded byte budget"));
+            }
+        }
+        Ok(())
+    }
+    fn flush_budget(&mut self) -> Result<()> {
+        if let Some((total, limit)) = self.budget
+            && self.local_used > 0
+        {
+            let delta = std::mem::take(&mut self.local_used);
+            let prev = total.fetch_add(delta, Ordering::Relaxed);
+            if prev.checked_add(delta).is_none_or(|sum| sum > limit) {
+                return Err(corrupt("decoded byte budget"));
+            }
+        }
+        Ok(())
+    }
     fn take(&mut self, n: usize) -> Result<&'a [u8]> {
         let end = self
             .pos
@@ -592,10 +725,13 @@ impl<'a> Reader<'_, 'a> {
         Ok(self.strings[id])
     }
     pub(crate) fn string(&mut self) -> Result<String> {
-        self.str().map(str::to_owned)
+        let s = self.str()?;
+        self.charge(s.len().saturating_add(std::mem::size_of::<String>()))?;
+        Ok(s.to_owned())
     }
     pub(crate) fn key(&mut self) -> Result<Field> {
         let id = self.index(self.keys.len())?;
+        self.charge(std::mem::size_of::<Field>())?;
         Ok(self.keys[id].clone())
     }
     pub(crate) fn indices(&mut self, bound: usize) -> Result<Vec<usize>> {
@@ -605,6 +741,10 @@ impl<'a> Reader<'_, 'a> {
             1 => false,
             _ => return Err(corrupt("index list")),
         };
+        if n > self.buf.len() - self.pos {
+            return Err(corrupt("count exceeds data"));
+        }
+        self.charge(n.saturating_mul(std::mem::size_of::<usize>()))?;
         let mut out = Vec::with_capacity(n);
         let mut previous = 0usize;
         for _ in 0..n {
@@ -643,6 +783,7 @@ impl<'a> Reader<'_, 'a> {
             4 => Value::String(self.string()?),
             5 => {
                 let n = self.len(1)?;
+                self.charge(n.saturating_mul(std::mem::size_of::<Value>()))?;
                 let mut items = Vec::with_capacity(n);
                 for _ in 0..n {
                     items.push(self.value_at(depth + 1)?);
@@ -651,6 +792,7 @@ impl<'a> Reader<'_, 'a> {
             }
             6 => {
                 let n = self.len(2)?;
+                self.charge(n.saturating_mul(std::mem::size_of::<(String, Value)>()))?;
                 let mut map = Map::with_capacity(n);
                 for _ in 0..n {
                     let k = self.string()?;
@@ -739,6 +881,8 @@ mod tests {
                 pos: 0,
                 strings: &[number],
                 keys: &[],
+                budget: None,
+                local_used: 0,
             };
             assert!(
                 r.value().is_err(),
@@ -752,6 +896,8 @@ mod tests {
             pos: 0,
             strings: &[],
             keys: &[],
+            budget: None,
+            local_used: 0,
         };
         assert!(r.uvar().is_err(), "accepted an overflowing 64-bit varint");
     }

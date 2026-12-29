@@ -20,10 +20,11 @@ use hashbrown::HashTable;
 use serde_json::Value;
 use std::{
     cell::Cell,
+    collections::hash_map::RandomState,
     hash::{BuildHasher, Hasher},
     mem::MaybeUninit,
     sync::{
-        Mutex, PoisonError,
+        LazyLock, Mutex, PoisonError,
         atomic::{AtomicPtr, AtomicU64, Ordering},
     },
 };
@@ -60,6 +61,20 @@ const BASE_BITS: u32 = 6;
 /// Per-shard capacity: local index < 2^25, so an id stays below 2^31.
 const LOCAL_LIMIT: u32 = (VId::LIMIT - RESERVED) >> SHARD_BITS;
 const CHUNKS: usize = 20;
+
+/// Maximum byte length of one interned string or number text; longer scalars
+/// stay per-record (reclaimed on drop) rather than pinned in the static table.
+pub(crate) const MAX_VALUE_BYTES: usize = 8 * 1024;
+/// Hard ceiling on total interned text bytes across all shards.
+pub(crate) const MAX_TABLE_BYTES: u64 = 256 * 1024 * 1024;
+/// Hard ceiling on total distinct interned entries across all shards.
+pub(crate) const MAX_TABLE_VALUES: u64 = 4_000_000;
+/// Per-shard entry ceiling, strictly `<= LOCAL_LIMIT`.
+const MAX_SHARD_VALUES: u32 = if LOCAL_LIMIT < (1 << 18) {
+    LOCAL_LIMIT
+} else {
+    1 << 18
+};
 
 static NULL: Value = Value::Null;
 static FALSE: Value = Value::Bool(false);
@@ -119,6 +134,9 @@ impl Shard {
 }
 
 static TABLE: [Shard; SHARDS] = [const { Shard::new() }; SHARDS];
+static HASH_STATE: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+static TOTAL_BYTES: AtomicU64 = AtomicU64::new(0);
+static TOTAL_VALUES: AtomicU64 = AtomicU64::new(0);
 
 static WRITE_BACKS: AtomicU64 = AtomicU64::new(0);
 static SPILLS: AtomicU64 = AtomicU64::new(0);
@@ -131,7 +149,7 @@ fn locate(local: u32) -> (usize, usize) {
 }
 
 fn hash(tag: u8, text: &str) -> u64 {
-    let mut h = foldhash::fast::FixedState::with_seed(0x6772_6170_6869_636c).build_hasher();
+    let mut h = HASH_STATE.build_hasher();
     h.write_u8(tag);
     h.write(text.as_bytes());
     h.finish()
@@ -170,19 +188,56 @@ fn find(inner: &Inner, shard: &Shard, h: u64, tag: u8, text: &str) -> Option<u32
         .copied()
 }
 
+const _: () = assert!(MAX_SHARD_VALUES <= LOCAL_LIMIT);
+
+fn can_reserve(shard_len: u32, text_len: u64) -> bool {
+    shard_len < MAX_SHARD_VALUES
+        && text_len <= MAX_VALUE_BYTES as u64
+        && TOTAL_VALUES.load(Ordering::Acquire) < MAX_TABLE_VALUES
+        && TOTAL_BYTES
+            .load(Ordering::Acquire)
+            .checked_add(text_len)
+            .is_some_and(|next| next <= MAX_TABLE_BYTES)
+}
+
 /// Store a value that `find` just missed, under the same lock.
-fn insert_new(inner: &mut Inner, s: usize, h: u64, value: Value) -> VId {
-    let shard = &TABLE[s];
+/// Returns `Err(value)` when the table or value-length caps are reached.
+fn try_insert_new(inner: &mut Inner, s: usize, h: u64, value: Value) -> Result<VId, Value> {
     let local = inner.len;
-    assert!(local < LOCAL_LIMIT, "value table full");
-    inner.text_bytes += key_of(&value).1.len() as u64;
+    if local >= MAX_SHARD_VALUES {
+        return Err(value);
+    }
+    let text_len = key_of(&value).1.len() as u64;
+    if text_len > MAX_VALUE_BYTES as u64 {
+        return Err(value);
+    }
+    if TOTAL_VALUES
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+            (cur < MAX_TABLE_VALUES).then_some(cur + 1)
+        })
+        .is_err()
+    {
+        return Err(value);
+    }
+    if TOTAL_BYTES
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+            let next = cur.checked_add(text_len)?;
+            (next <= MAX_TABLE_BYTES).then_some(next)
+        })
+        .is_err()
+    {
+        TOTAL_VALUES.fetch_sub(1, Ordering::Release);
+        return Err(value);
+    }
+    let shard = &TABLE[s];
+    inner.text_bytes += text_len;
     shard.put(local, value);
     inner.len += 1;
     inner.index.insert_unique(h, local, |&l| {
         let (t, x) = key_of(shard.get(l));
         hash(t, x)
     });
-    encode(s, local)
+    Ok(encode(s, local))
 }
 
 /// Slots of the per-thread cache of recently interned ids.
@@ -211,41 +266,53 @@ fn remember(h: u64, id: VId) {
     RECENT_IDS.with(|ids| ids[recent_slot(h)].set(id.0));
 }
 
-/// Intern a string or number, moving it in only when it is new.
-fn intern_owned(value: Value) -> VId {
+/// Intern a string or number, moving it in only when it is new and within caps.
+fn try_intern_owned(value: Value) -> Result<VId, Value> {
     let (tag, text) = key_of(&value);
+    if text.len() > MAX_VALUE_BYTES {
+        return Err(value);
+    }
     let h = hash(tag, text);
     if let Some(id) = recent(h, tag, text) {
-        return id;
+        return Ok(id);
     }
     let s = shard_of(h);
     let id = {
         let mut inner = lock(&TABLE[s]);
         match find(&inner, &TABLE[s], h, tag, text) {
             Some(local) => encode(s, local),
-            None => insert_new(&mut inner, s, h, value),
+            None => try_insert_new(&mut inner, s, h, value)?,
         }
     };
     remember(h, id);
-    id
+    Ok(id)
 }
 
-/// Intern a string or number by its kind and text, building it only when new.
-fn intern_with(tag: u8, text: &str, make: impl FnOnce() -> Value) -> VId {
+/// Intern a string or number by its kind and text, building it only when new
+/// and within caps.
+fn try_intern_with(tag: u8, text: &str, make: impl FnOnce() -> Value) -> Option<VId> {
+    if text.len() > MAX_VALUE_BYTES {
+        return None;
+    }
     let h = hash(tag, text);
     if let Some(id) = recent(h, tag, text) {
-        return id;
+        return Some(id);
     }
     let s = shard_of(h);
     let id = {
         let mut inner = lock(&TABLE[s]);
         match find(&inner, &TABLE[s], h, tag, text) {
             Some(local) => encode(s, local),
-            None => insert_new(&mut inner, s, h, make()),
+            None => {
+                if !can_reserve(inner.len, text.len() as u64) {
+                    return None;
+                }
+                try_insert_new(&mut inner, s, h, make()).ok()?
+            }
         }
     };
     remember(h, id);
-    id
+    Some(id)
 }
 
 /// Whether `value` is a scalar the table stores (everything but arrays and
@@ -254,33 +321,42 @@ pub fn is_scalar(value: &Value) -> bool {
     !matches!(value, Value::Array(_) | Value::Object(_))
 }
 
-/// The id of a scalar `value`, moving it in only when it is new; arrays and
-/// objects come back unchanged.
+/// The id of a scalar `value`, moving it in only when it is new; arrays,
+/// objects, and values rejected by table/length caps come back unchanged.
 pub fn intern(value: Value) -> Result<VId, Value> {
     match &value {
         Value::Null => Ok(VId::NULL),
         Value::Bool(false) => Ok(VId::FALSE),
         Value::Bool(true) => Ok(VId::TRUE),
-        Value::String(_) | Value::Number(_) => Ok(intern_owned(value)),
+        Value::String(_) | Value::Number(_) => try_intern_owned(value),
         Value::Array(_) | Value::Object(_) => Err(value),
     }
 }
 
-/// The id of a scalar `value`, cloning it only when it is new.
+/// The id of a scalar `value`, cloning it only when it is new; `None` for
+/// arrays, objects, or when table/length caps prevent interning.
 pub fn intern_ref(value: &Value) -> Option<VId> {
     match value {
         Value::Null => Some(VId::NULL),
         Value::Bool(false) => Some(VId::FALSE),
         Value::Bool(true) => Some(VId::TRUE),
-        Value::String(s) => Some(intern_with(TAG_STRING, s, || value.clone())),
-        Value::Number(n) => Some(intern_with(TAG_NUMBER, n.as_str(), || value.clone())),
+        Value::String(s) => try_intern_with(TAG_STRING, s, || value.clone()),
+        Value::Number(n) => try_intern_with(TAG_NUMBER, n.as_str(), || value.clone()),
         Value::Array(_) | Value::Object(_) => None,
     }
 }
 
+/// The id of the string `text` if within table/length caps; allocates nothing
+/// when it is already present.
+pub fn try_intern_str(text: &str) -> Option<VId> {
+    try_intern_with(TAG_STRING, text, || Value::String(text.to_owned()))
+}
+
 /// The id of the string `text`; allocates nothing when it is already present.
+/// Panics if the value table caps are exceeded; prefer [`try_intern_str`] for
+/// untrusted strings.
 pub fn intern_str(text: &str) -> VId {
-    intern_with(TAG_STRING, text, || Value::String(text.to_owned()))
+    try_intern_str(text).expect("value table full or string exceeds interning limit")
 }
 
 /// The value an id stands for. Takes no lock.
@@ -476,5 +552,19 @@ mod tests {
             }
         }
         assert_eq!(seen.len(), 3000);
+    }
+
+    #[test]
+    fn oversized_strings_are_not_interned() {
+        let huge = "x".repeat(MAX_VALUE_BYTES + 1);
+        assert_eq!(
+            intern(Value::String(huge.clone())),
+            Err(Value::String(huge.clone()))
+        );
+        assert_eq!(intern_ref(&Value::String(huge.clone())), None);
+        assert_eq!(try_intern_str(&huge), None);
+        let at_cap = "y".repeat(MAX_VALUE_BYTES);
+        let id = try_intern_str(&at_cap).expect("at-cap string interns");
+        assert_eq!(resolve(id).as_str(), Some(at_cap.as_str()));
     }
 }

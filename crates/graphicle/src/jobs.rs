@@ -476,6 +476,61 @@ pub fn with_lease_heartbeat<T>(
     })
 }
 
+pub async fn with_lease_heartbeat_async<F, T>(
+    store: &Store,
+    job: &Job,
+    every: std::time::Duration,
+    work: F,
+) -> T
+where
+    F: std::future::Future<Output = T>,
+{
+    let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let beat_store = store.clone();
+    let beat_job = job.clone();
+    let handle = tokio::spawn(async move {
+        let mut wait = every;
+        loop {
+            tokio::select! {
+                _ = &mut stop_rx => break,
+                _ = tokio::time::sleep(wait) => {}
+            }
+            let store_for_tick = beat_store.clone();
+            let job_for_tick = beat_job.clone();
+            let renewed = tokio::task::spawn_blocking(move || {
+                store_for_tick
+                    .connect()
+                    .and_then(|db| {
+                        db.busy_timeout(BEAT_WAIT)?;
+                        renew(&db, &job_for_tick)
+                    })
+                    .is_ok()
+            })
+            .await
+            .unwrap_or(false);
+            wait = if renewed {
+                every
+            } else {
+                every.min(BEAT_RETRY)
+            };
+        }
+    });
+    struct AbortOnDrop(Option<tokio::task::AbortHandle>);
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            if let Some(handle) = self.0.take() {
+                handle.abort();
+            }
+        }
+    }
+    let mut guard = AbortOnDrop(Some(handle.abort_handle()));
+    let value = work.await;
+    let _ = stop_tx.send(());
+    guard.0.take();
+    let _ = handle.await;
+    value
+}
+
 /// Execute a `project` job: build (or replay) the episode for the head set
 /// recorded at enqueue time and attach its labels. Skips when the head set
 /// moved on — the newer commit queued its own projection. The job's lease
@@ -525,19 +580,19 @@ fn project_job(store: &Store, job: &Job) -> Result<Value> {
         Ok((p, identifier, current))
     };
     let skipped = |current: &str| json!({"skipped":true,"reason":"head set changed before projection","episode":expected,"current_episode":current});
-    // Build on a read-only snapshot: extraction never holds the write lock,
-    // so other writers are not kept waiting while a large repository parses.
-    let built = store.read(|db| {
+    // Build outside any DB read/write transaction: extraction never holds
+    // a pooled connection or snapshot across multi-minute tree-sitter parses.
+    let identifier = match store.read(|db| {
         let (_, identifier, current) = scope(db)?;
         if current != expected {
             return Ok(Err(current));
         }
-        Ok(Ok(crate::graph_projection::prebuild(db, &identifier)?))
-    })?;
-    let built = match built {
-        Ok(built) => built,
+        Ok(Ok(identifier))
+    })? {
+        Ok(identifier) => identifier,
         Err(current) => return Ok(skipped(&current)),
     };
+    let built = crate::graph_projection::prebuild_store(store, &identifier)?;
     store.transaction(|db| {
         let (p, identifier, current) = scope(db)?;
         let identifier = identifier.as_str();
@@ -758,18 +813,39 @@ pub(crate) fn leased(db: &Connection, job: &Job) -> Result<()> {
 }
 
 fn link_job(store: &Store, job: &Job) -> Result<Value> {
-    // The document step runs whatever the import step did: a project whose
-    // graph cannot be read fails the import step for the workspace, but
-    // leaves the other projects' documents linking.
+    // Abort immediately if the import step failed due to lease expiry or
+    // credential/authorization denial so doc_links::relink does not
+    // scan the workspace needlessly. Otherwise, let doc_links::relink run so
+    // a single unreadable graph leaves other projects' documents linking.
     let imports = contained("Linking the projects", || {
         crate::import_links::run(store, job)
     });
+    if let Err(error) = &imports
+        && matches!(
+            error.status,
+            axum::http::StatusCode::CONFLICT
+                | axum::http::StatusCode::FORBIDDEN
+                | axum::http::StatusCode::UNAUTHORIZED
+        )
+    {
+        return imports;
+    }
     let documents = match contained("Linking the documents", || {
         crate::doc_links::relink(store, &job.workspace, &job.principal_hash, |db| {
             leased(db, job)
         })
     }) {
         Ok(summary) => summary,
+        Err(error)
+            if matches!(
+                error.status,
+                axum::http::StatusCode::CONFLICT
+                    | axum::http::StatusCode::FORBIDDEN
+                    | axum::http::StatusCode::UNAUTHORIZED
+            ) =>
+        {
+            return Err(error);
+        }
         Err(error) => json!({"error": error.message}),
     };
     let mut result = imports?;
@@ -929,7 +1005,20 @@ pub fn drain_projection_until(
     repository: &str,
     stop: Option<&AtomicBool>,
 ) -> Result<Vec<Value>> {
-    drain(store, repository, stop, false)
+    drain(store, repository, stop, false, true)
+}
+
+/// [`drain_projection_until`] with explicit control over whether workspace-wide
+/// `link` jobs are drained locally (`drain_links`). When `false` (`sync
+/// --no-link`, `GRAPHICLE_NO_LINK_DRAIN=1`), `project` jobs still run and
+/// enqueue the workspace `link` job, leaving a dedicated worker to run it.
+pub fn drain_projection_options(
+    store: &Store,
+    repository: &str,
+    stop: Option<&AtomicBool>,
+    drain_links: bool,
+) -> Result<Vec<Value>> {
+    drain(store, repository, stop, false, drain_links)
 }
 
 /// [`drain_projection`]; with `say`, it tells on standard error when another
@@ -939,7 +1028,7 @@ pub(crate) fn drain_projection_telling(
     repository: &str,
     say: bool,
 ) -> Result<Vec<Value>> {
-    drain(store, repository, None, say)
+    drain(store, repository, None, say, true)
 }
 
 fn drain(
@@ -947,6 +1036,7 @@ fn drain(
     repository: &str,
     stop: Option<&AtomicBool>,
     say: bool,
+    drain_links: bool,
 ) -> Result<Vec<Value>> {
     let stopped = || stop.is_some_and(|flag| flag.load(Ordering::Relaxed));
     let mut results = Vec::new();
@@ -976,7 +1066,8 @@ fn drain(
         if let Some(error) = failed {
             return Err(Error::bad(format!("Graph projection failed: {error}")));
         }
-        if let Some(link) = link
+        if drain_links
+            && let Some(link) = link
             && let Some(owner) = store.read(|db| {
                 Ok(
                     one(db, "SELECT repository_id FROM am_jobs WHERE id=?", [&link])?
@@ -989,16 +1080,18 @@ fn drain(
         }
     }
     let mut workspace = None;
-    for owner in &linked {
-        while !stopped() {
-            let Some(job) = when_free(store, || store.lease_job_of_kind(owner, "link"))? else {
-                if behind_a_link(store, owner, &stopped, say, LINK_SILENCE)? {
-                    continue;
-                }
-                break;
-            };
-            results.push(link_here(store, &job)?);
-            workspace = Some(job.workspace);
+    if drain_links {
+        for owner in &linked {
+            while !stopped() {
+                let Some(job) = when_free(store, || store.lease_job_of_kind(owner, "link"))? else {
+                    if behind_a_link(store, owner, &stopped, say, LINK_SILENCE)? {
+                        continue;
+                    }
+                    break;
+                };
+                results.push(link_here(store, &job)?);
+                workspace = Some(job.workspace);
+            }
         }
     }
     if let Some(workspace) = workspace {
@@ -1139,6 +1232,32 @@ pub fn guarded_read<T>(
         f(db, &p, &repository)
     })
 }
+/// Lightweight cancellation/lease/revocation check for polling loops between
+/// lease renewals: checks `am_jobs` and principal authorization without loading
+/// or hashing source documents.
+pub(crate) fn active_lightweight(store: &Store, job: &Job) -> Result<()> {
+    store.read(|db| {
+        let row = one(
+            db,
+            "SELECT state,lease_token,lease_until FROM am_jobs WHERE id=?",
+            [&job.id],
+        )?
+        .ok_or_else(|| Error::conflict("Job was removed"))?;
+        if row["state"] != "running"
+            || s(&row, "lease_token") != job.lease
+            || s(&row, "lease_until") < now().as_str()
+        {
+            return Err(Error::conflict("Job lease expired or was cancelled"));
+        }
+        authorize_hash(
+            db,
+            &job.workspace,
+            &job.principal_hash,
+            permission(&job.kind)?,
+        )?;
+        Ok(())
+    })
+}
 /// The job still holds its lease, its principal still has the permission, and
 /// the sources and reviewed memory it was queued against are unchanged.
 fn still_valid(db: &Connection, job: &Job) -> Result<(Principal, Value)> {
@@ -1184,7 +1303,7 @@ fn still_valid(db: &Connection, job: &Job) -> Result<(Principal, Value)> {
 pub(crate) const LEASE_EXPIRED: &str = "Worker lease expired; inference billing may be unknown";
 
 fn expire_leases(db: &Connection, stamp: &str) -> Result<()> {
-    db.execute("UPDATE am_jobs SET state=CASE WHEN attempt<max_attempts THEN 'retry' ELSE 'failed' END,error=?,lease_token=NULL,lease_until=NULL,updated_at=? WHERE state='running' AND lease_until<?",params![LEASE_EXPIRED,stamp,stamp])?;
+    db.execute("UPDATE am_jobs SET state=CASE WHEN attempt<max_attempts AND NOT EXISTS(SELECT 1 FROM am_call_reservations r WHERE r.job_id=am_jobs.id AND r.state IN ('unknown_usage','started')) THEN 'retry' ELSE 'failed' END,error=?,lease_token=NULL,lease_until=NULL,updated_at=? WHERE state='running' AND lease_until<?",params![LEASE_EXPIRED,stamp,stamp])?;
     Ok(())
 }
 
@@ -1753,7 +1872,12 @@ impl Store {
             if s(&current,"lease_token")!=job.lease || current["state"]!="running" {return Ok(());}
             let (state,value,error)=match result {Ok(value)=>("complete",Some(value.to_string()),None),Err(error)=>{
                 db.execute("DELETE FROM am_model_cache WHERE repository_id=? AND request_hash IN (SELECT request_hash FROM am_model_calls WHERE job_id=?)",params![job.repository,job.id])?;
-                let retry=current["attempt"].as_u64()<current["max_attempts"].as_u64() && error.status!=axum::http::StatusCode::CONFLICT && error.status!=axum::http::StatusCode::FORBIDDEN;
+                let has_unknown_or_started: bool = db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM am_call_reservations WHERE job_id=? AND state IN ('unknown_usage','started'))",
+                    [&job.id],
+                    |r| r.get(0),
+                )?;
+                let retry=!has_unknown_or_started && current["attempt"].as_u64()<current["max_attempts"].as_u64() && error.status!=axum::http::StatusCode::CONFLICT && error.status!=axum::http::StatusCode::FORBIDDEN;
                 (if retry {"retry"}else{"failed"},None,Some(error.message))
             }};
             // Exponential backoff per attempt (G08): 30 s, 60 s, 120 s, ... capped.
@@ -1772,29 +1896,36 @@ pub struct Worker {
     pub store: Store,
     pub config: Arc<model::Config>,
     pub client: reqwest::Client,
+    pub(crate) redis:
+        Arc<std::sync::Mutex<std::collections::HashMap<String, redis::aio::MultiplexedConnection>>>,
 }
 impl Worker {
     pub fn new(store: Store, config: model::Config) -> Result<Self> {
+        let config = config.owned();
         config.validate()?;
         Ok(Self {
             store,
             config: Arc::new(config),
             client: model::client()?,
+            redis: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         })
     }
     pub async fn once(&self) -> Result<bool> {
         self.once_except(&[]).await
     }
+    pub async fn once_job(&self) -> Result<bool> {
+        Ok(self.turn_with(&[], false).await?.0)
+    }
     /// [`Worker::once`] that leaves the jobs whose kind is in `left` to
     /// another process ([`crate::serve_jobs`]).
     pub async fn once_except(&self, left: &[&'static str]) -> Result<bool> {
-        Ok(self.turn(left).await?.0)
+        Ok(self.turn_with(left, true).await?.0)
     }
     /// [`Worker::once`] for a process that may end after it: also the
     /// workspace of the job it ran, when that was a `link` job. Such a process
     /// calls [`Worker::link_what_waits`] before it ends.
     pub async fn once_linking(&self) -> Result<(bool, Option<String>)> {
-        let (worked, job) = self.turn(&[]).await?;
+        let (worked, job) = self.turn_with(&[], true).await?;
         Ok((
             worked,
             job.filter(|job| job.kind == "link")
@@ -1810,9 +1941,16 @@ impl Worker {
         Ok(())
     }
     /// Run the next job, if any: whether anything was done, and that job.
-    async fn turn(&self, left: &[&'static str]) -> Result<(bool, Option<Job>)> {
-        let maintenance = crate::model::client_with_timeout(std::time::Duration::from_secs(30))?;
-        let cleaned = crate::projection::once(&self.store, &maintenance).await?;
+    async fn turn_with(
+        &self,
+        left: &[&'static str],
+        run_maintenance: bool,
+    ) -> Result<(bool, Option<Job>)> {
+        let cleaned = if run_maintenance {
+            crate::projection::once(&self.store, &self.client).await?
+        } else {
+            false
+        };
         // G08 admission: lease only work whose CPU/model permit is in hand, so
         // a job never spends its lease waiting behind another worker.
         let bounds = crate::ingestion::Bounds::from_config(&self.config);
@@ -1840,14 +1978,19 @@ impl Worker {
         self.store.finish_job(&job, result)?;
         // A finished automatic round or source sync may call for the next
         // observation round now rather than at the next scheduler poll.
-        let connector =
-            job.payload["auto"]["connector_id"]
+        let connector = job.payload["auto"]["connector_id"]
+            .as_str()
+            .or(job.payload["connector_id"]
                 .as_str()
-                .or(job.payload["connector_id"]
-                    .as_str()
-                    .filter(|_| job.kind == "connector"));
+                .filter(|_| job.kind == "connector"))
+            .map(str::to_string);
         if let Some(connector) = connector {
-            self.store.auto_observe(&self.config, Some(connector)).ok();
+            let store = self.store.clone();
+            let config = self.config.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                store.auto_observe(&config, Some(connector.as_str())).ok();
+            })
+            .await;
         }
         Ok((true, Some(job)))
     }

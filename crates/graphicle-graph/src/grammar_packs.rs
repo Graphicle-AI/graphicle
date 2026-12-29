@@ -13,33 +13,36 @@
 //! Loading a shared library runs its code, so a pack is verified before it
 //! is loaded: its SHA-256 must be one this binary was built to accept (the
 //! `pack=sha256,...` list in `GRAPHICLE_PACK_DIGESTS` at build time, for
-//! release builds that ship their packs), or, when the binary names none,
-//! the digest recorded for it in the `manifest.json` that
-//! `tools/build_grammar_packs.py` writes next to the packs. The manifest
-//! check catches a corrupted or swapped pack, not a manifest rewritten with
-//! it; only put packs you built or trust in these directories.
-//! `GRAPHICLE_GRAMMAR_UNVERIFIED=1` skips the manifest check.
+//! release builds that ship their packs). Unsigned co-located `manifest.json`
+//! files are refused unless `GRAPHICLE_GRAMMAR_UNVERIFIED=1` is explicitly set
+//! for local unverified development packs.
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
+    io::{ErrorKind, Read, Write},
     path::{Path, PathBuf},
-    sync::{LazyLock, Mutex},
+    sync::{LazyLock, Mutex, PoisonError},
 };
 use tree_sitter::Language;
 
-/// `pack=sha256` pairs accepted by this build (empty: use the manifest).
+/// `pack=sha256` pairs accepted by this build (required unless
+/// `GRAPHICLE_GRAMMAR_UNVERIFIED=1` is explicitly set).
 const BUILT_IN_DIGESTS: Option<&str> = option_env!("GRAPHICLE_PACK_DIGESTS");
+const MAX_PACK_BYTES: u64 = 64 * 1024 * 1024;
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Checks the pack at `path` before it is loaded (see the module docs).
-fn verify(pack: &str, path: &Path) -> Result<(), String> {
-    let bytes = std::fs::read(path)
-        .map_err(|e| format!("cannot read grammar pack {}: {e}", path.display()))?;
-    let digest = hex(&Sha256::digest(&bytes));
-    if let Some(list) = BUILT_IN_DIGESTS.filter(|l| !l.trim().is_empty()) {
+fn verify_bytes_with(
+    pack: &str,
+    path: &Path,
+    bytes: &[u8],
+    built_in_digests: Option<&str>,
+    allow_unverified: bool,
+) -> Result<(), String> {
+    let digest = hex(&Sha256::digest(bytes));
+    if let Some(list) = built_in_digests.filter(|l| !l.trim().is_empty()) {
         let accepted = list
             .split(',')
             .filter_map(|item| item.trim().split_once('='))
@@ -53,33 +56,128 @@ fn verify(pack: &str, path: &Path) -> Result<(), String> {
             ))
         };
     }
-    if std::env::var("GRAPHICLE_GRAMMAR_UNVERIFIED").is_ok_and(|v| v == "1") {
+    if allow_unverified {
         return Ok(());
     }
-    let manifest = path.with_file_name("manifest.json");
-    let recorded = std::fs::read(&manifest)
-        .ok()
-        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-        .and_then(|m| {
-            let entry = m.get("packs")?.get(pack)?;
-            let file = entry.get("file")?.as_str()?;
-            let name = path.file_name()?.to_str()?;
-            (file == name).then(|| entry.get("sha256")?.as_str().map(str::to_string))?
-        });
-    match recorded {
-        Some(d) if d.eq_ignore_ascii_case(&digest) => Ok(()),
-        Some(d) => Err(format!(
-            "grammar pack {} has sha256 {digest}, but {} records {d}",
-            path.display(),
-            manifest.display()
-        )),
-        None => Err(format!(
-            "grammar pack {} is not recorded in {} (written by tools/build_grammar_packs.py); \
-             set GRAPHICLE_GRAMMAR_UNVERIFIED=1 to load it anyway",
-            path.display(),
-            manifest.display()
-        )),
+    Err(format!(
+        "refusing unverified grammar pack {} (sha256 {digest}): binary has no built-in \
+         GRAPHICLE_PACK_DIGESTS root of trust and unsigned manifest.json is not trusted; \
+         set GRAPHICLE_GRAMMAR_UNVERIFIED=1 to load local packs anyway",
+        path.display()
+    ))
+}
+
+/// Checks the already-read pack `bytes` before loading (see the module docs).
+fn verify_bytes(pack: &str, path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let allow_unverified = std::env::var("GRAPHICLE_GRAMMAR_UNVERIFIED").is_ok_and(|v| v == "1");
+    verify_bytes_with(pack, path, bytes, BUILT_IN_DIGESTS, allow_unverified)
+}
+
+fn check_dir_safe(dir: &Path) -> Result<(), String> {
+    let meta = std::fs::symlink_metadata(dir)
+        .map_err(|e| format!("cannot inspect grammar directory {}: {e}", dir.display()))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(format!(
+            "refusing symlink or non-directory grammar directory {}",
+            dir.display()
+        ));
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let euid = nix::unistd::geteuid().as_raw();
+        if meta.uid() != euid && meta.uid() != 0 {
+            return Err(format!(
+                "refusing grammar directory {} not owned by current user or root",
+                dir.display()
+            ));
+        }
+        if meta.mode() & 0o022 != 0 {
+            return Err(format!(
+                "refusing writable grammar directory {} (mode {:o})",
+                dir.display(),
+                meta.mode() & 0o7777
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn open_verified_pack(dir: &Path, path: &Path) -> Result<(std::fs::File, Vec<u8>), String> {
+    check_dir_safe(dir)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x0020_0000);
+    }
+    let file = options
+        .open(path)
+        .map_err(|e| format!("cannot open grammar pack {}: {e}", path.display()))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("cannot stat grammar pack {}: {e}", path.display()))?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x0400 != 0 {
+            return Err(format!(
+                "refusing reparse-point grammar pack {}",
+                path.display()
+            ));
+        }
+    }
+    if !meta.is_file() {
+        return Err(format!(
+            "refusing non-regular grammar pack {}",
+            path.display()
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let euid = nix::unistd::geteuid().as_raw();
+        if meta.uid() != euid && meta.uid() != 0 {
+            return Err(format!(
+                "refusing grammar pack {} not owned by current user or root",
+                path.display()
+            ));
+        }
+        if meta.mode() & 0o022 != 0 {
+            return Err(format!(
+                "refusing writable grammar pack {} (mode {:o})",
+                path.display(),
+                meta.mode() & 0o7777
+            ));
+        }
+    }
+    if meta.len() > MAX_PACK_BYTES {
+        return Err(format!(
+            "grammar pack {} exceeds {} byte cap",
+            path.display(),
+            MAX_PACK_BYTES
+        ));
+    }
+    let mut bytes = Vec::new();
+    let _ = bytes.try_reserve_exact(usize::try_from(meta.len()).unwrap_or(0));
+    (&file)
+        .take(MAX_PACK_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("cannot read grammar pack {}: {e}", path.display()))?;
+    if bytes.len() as u64 > MAX_PACK_BYTES {
+        return Err(format!(
+            "grammar pack {} exceeds {} byte cap",
+            path.display(),
+            MAX_PACK_BYTES
+        ));
+    }
+    Ok((file, bytes))
 }
 
 /// (pack, symbol, node kinds, parse states) of every grammar a pack can
@@ -292,16 +390,130 @@ pub fn search_path() -> Vec<PathBuf> {
     dirs
 }
 
-static LOADED: LazyLock<Mutex<HashMap<&'static str, Result<Language, String>>>> =
-    LazyLock::new(Mutex::default);
+static LOADED: LazyLock<Mutex<HashMap<&'static str, Language>>> = LazyLock::new(Mutex::default);
+static PACK_LOCKS: [Mutex<()>; PACKS.len()] = [const { Mutex::new(()) }; PACKS.len()];
 
 /// The grammar `symbol` from its pack, loaded once per process.
+/// Never caches errors and never holds the global `LOADED` mutex across I/O
+/// or `dlopen`.
 pub fn load(symbol: &'static str) -> Result<Language, String> {
-    let mut loaded = LOADED.lock().unwrap_or_else(|e| e.into_inner());
-    loaded
-        .entry(symbol)
-        .or_insert_with(|| load_uncached(symbol))
-        .clone()
+    let Some(pack_index) = PACKS.iter().position(|p| p.1 == symbol) else {
+        return Err(format!("{symbol} is not a grammar pack"));
+    };
+    {
+        let loaded = LOADED.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(language) = loaded.get(symbol) {
+            return Ok(language.clone());
+        }
+    }
+    let _guard = PACK_LOCKS[pack_index]
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    {
+        let loaded = LOADED.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(language) = loaded.get(symbol) {
+            return Ok(language.clone());
+        }
+    }
+    let language = load_uncached(symbol)?;
+    let mut loaded = LOADED.lock().unwrap_or_else(PoisonError::into_inner);
+    Ok(loaded.entry(symbol).or_insert(language).clone())
+}
+
+fn load_library_no_toctou(
+    pack: &str,
+    symbol: &str,
+    display_path: &Path,
+    file: &std::fs::File,
+    bytes: &[u8],
+    kinds: usize,
+    states: usize,
+) -> Result<Language, String> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        // The loader knows a library by the name it was opened under. This
+        // descriptor stays open with the library, so its number, and with it
+        // the name, never comes back for another pack.
+        let held = file
+            .try_clone()
+            .map_err(|e| format!("cannot open grammar pack {}: {e}", display_path.display()))?;
+        let fd_path = PathBuf::from(format!("/proc/self/fd/{}", held.as_raw_fd()));
+        if fd_path.exists() {
+            let language = open_library_at(&fd_path, display_path, pack, symbol, kinds, states)?;
+            std::mem::forget(held);
+            return Ok(language);
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = file;
+
+    let temp_dir = tempfile::Builder::new()
+        .prefix("graphicle-pack-")
+        .tempdir()
+        .map_err(|e| format!("cannot create private grammar staging dir: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(temp_dir.path(), std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("cannot lock down grammar staging dir: {e}"))?;
+    }
+    let staged = temp_dir.path().join(format!("{pack}.{}", extension()));
+    {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o700);
+        }
+        let mut out = opts
+            .open(&staged)
+            .map_err(|e| format!("cannot stage verified grammar pack: {e}"))?;
+        out.write_all(bytes)
+            .and_then(|()| out.flush())
+            .map_err(|e| format!("cannot write verified grammar pack: {e}"))?;
+    }
+    let language = open_library_at(&staged, display_path, pack, symbol, kinds, states)?;
+    #[cfg(windows)]
+    std::mem::forget(temp_dir);
+    Ok(language)
+}
+
+fn open_library_at(
+    load_path: &Path,
+    display_path: &Path,
+    pack: &str,
+    symbol: &str,
+    kinds: usize,
+    states: usize,
+) -> Result<Language, String> {
+    // SAFETY: `load_path` is either `/proc/self/fd/<verified-fd>` or a freshly
+    // written private `0700` file containing the exact SHA-256-verified bytes.
+    // The `Library` stays leaked only after `symbol` resolves and the
+    // node-kind / parse-state counts match the pinned grammar.
+    unsafe {
+        let lib = libloading::Library::new(load_path)
+            .map_err(|e| format!("cannot load grammar pack {}: {e}", display_path.display()))?;
+        let f: libloading::Symbol<unsafe extern "C" fn() -> *const ()> = lib
+            .get(symbol.as_bytes())
+            .map_err(|e| format!("{} does not export {symbol}: {e}", display_path.display()))?;
+        let raw = *f;
+        let language = Language::new(tree_sitter_language::LanguageFn::from_raw(raw));
+        if (language.node_kind_count(), language.parse_state_count()) != (kinds, states) {
+            let found_kinds = language.node_kind_count();
+            let found_states = language.parse_state_count();
+            drop(language);
+            drop(lib);
+            return Err(format!(
+                "grammar pack {} is a different {pack} grammar ({found_kinds} node kinds, \
+                 {found_states} parse states; this build needs {kinds} and {states})",
+                display_path.display(),
+            ));
+        }
+        std::mem::forget(lib);
+        Ok(language)
+    }
 }
 
 fn load_uncached(symbol: &str) -> Result<Language, String> {
@@ -309,48 +521,39 @@ fn load_uncached(symbol: &str) -> Result<Language, String> {
         .iter()
         .find(|p| p.1 == symbol)
         .ok_or_else(|| format!("{symbol} is not a grammar pack"))?;
-    let file = format!("{pack}.{}", extension());
+    let file_name = format!("{pack}.{}", extension());
     let dirs = search_path();
-    let path = dirs
-        .iter()
-        .map(|d| d.join(&file))
-        .find(|p| p.is_file())
-        .ok_or_else(|| {
-            format!(
-                "grammar pack `{file}` is not installed (this build does not link {pack}); \
-                 build it with tools/build_grammar_packs.py and put it in one of: {}",
-                dirs.iter()
-                    .map(|d| d.display().to_string())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )
-        })?;
-    // The digest check comes first: loading runs the library's code.
-    verify(pack, &path)?;
-    // SAFETY: the library is a tree-sitter grammar built from the pinned
-    // sources and verified above; it stays loaded for the life of the
-    // process (leaked below) because every `Language` points into its
-    // static data.
-    let language = unsafe {
-        let lib = libloading::Library::new(&path)
-            .map_err(|e| format!("cannot load grammar pack {}: {e}", path.display()))?;
-        let f: libloading::Symbol<unsafe extern "C" fn() -> *const ()> = lib
-            .get(symbol.as_bytes())
-            .map_err(|e| format!("{} does not export {symbol}: {e}", path.display()))?;
-        let raw = *f;
-        std::mem::forget(lib);
-        Language::new(tree_sitter_language::LanguageFn::from_raw(raw))
-    };
-    if (language.node_kind_count(), language.parse_state_count()) != (kinds, states) {
-        return Err(format!(
-            "grammar pack {} is a different {pack} grammar ({} node kinds, {} parse states; \
-             this build needs {kinds} and {states})",
-            path.display(),
-            language.node_kind_count(),
-            language.parse_state_count()
-        ));
+    let mut found = None;
+    for dir in &dirs {
+        let candidate = dir.join(&file_name);
+        match std::fs::symlink_metadata(&candidate) {
+            Ok(_) => {
+                found = Some((dir.as_path(), candidate));
+                break;
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(format!(
+                    "cannot inspect grammar pack {}: {e}",
+                    candidate.display()
+                ));
+            }
+        }
     }
-    Ok(language)
+    let (dir, path) = found.ok_or_else(|| {
+        format!(
+            "grammar pack `{file_name}` is not installed (this build does not link {pack}); \
+             build it with tools/build_grammar_packs.py and put it in one of: {}",
+            dirs.iter()
+                .map(|d| d.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    })?;
+    let (file, bytes) = open_verified_pack(dir, &path)?;
+    // The digest check comes before dlopen: loading runs the library's code.
+    verify_bytes(pack, &path, &bytes)?;
+    load_library_no_toctou(pack, symbol, &path, &file, &bytes, kinds, states)
 }
 
 /// A grammar: linked in when its feature is enabled, else from its pack.
@@ -421,30 +624,33 @@ mod verify_tests {
     }
 
     #[test]
-    fn packs_must_match_their_manifest_digest() {
+    fn unsigned_manifest_is_rejected_and_built_in_digests_are_enforced() {
         let dir = tempfile::tempdir().unwrap();
+        let pack_bytes = b"not really a library";
         let pack = dir.path().join("zig.so");
-        std::fs::write(&pack, b"not really a library").unwrap();
-        assert!(
-            super::verify("zig", &pack)
-                .unwrap_err()
-                .contains("not recorded")
-        );
-        let digest = super::hex(&<sha2::Sha256 as sha2::Digest>::digest(
-            b"not really a library",
-        ));
+        std::fs::write(&pack, pack_bytes).unwrap();
+        let digest = super::hex(&<sha2::Sha256 as sha2::Digest>::digest(pack_bytes));
+        // Even with a matching co-located manifest.json, loading fails closed
+        // when no built-in digests exist and unverified mode is not opted in.
         std::fs::write(
             dir.path().join("manifest.json"),
             serde_json::json!({"packs": {"zig": {"file": "zig.so", "sha256": digest}}}).to_string(),
         )
         .unwrap();
-        if super::BUILT_IN_DIGESTS.is_none_or(|l| l.trim().is_empty()) {
-            super::verify("zig", &pack).unwrap();
-            // A pack is checked against its own entry, not any entry.
-            assert!(super::verify("dm", &pack).is_err());
-        }
-        std::fs::write(&pack, b"swapped").unwrap();
-        assert!(super::verify("zig", &pack).is_err());
+        assert!(
+            super::verify_bytes_with("zig", &pack, pack_bytes, None, false)
+                .unwrap_err()
+                .contains("unsigned manifest.json is not trusted")
+        );
+
+        let digests = format!("zig={digest}");
+        super::verify_bytes_with("zig", &pack, pack_bytes, Some(&digests), false).unwrap();
+        // A pack is checked against its own entry, not any entry.
+        assert!(super::verify_bytes_with("dm", &pack, pack_bytes, Some(&digests), false).is_err());
+        // Built-in digests cannot be bypassed by allow_unverified.
+        assert!(super::verify_bytes_with("zig", &pack, b"swapped", Some(&digests), true).is_err());
+        // Explicit unverified opt-in works only when built-in digests are absent.
+        super::verify_bytes_with("zig", &pack, pack_bytes, None, true).unwrap();
     }
 }
 
@@ -488,6 +694,42 @@ mod tests {
                 "{symbol}"
             );
             assert!(super::linked(symbol));
+        }
+    }
+
+    /// Two packs loaded one after the other, each file closed after its load,
+    /// are two libraries, though the second file gets the first one's
+    /// descriptor number.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_second_pack_is_not_taken_for_the_first() {
+        let dir = tempfile::tempdir().unwrap();
+        for (pack, kinds) in [("first", 3usize), ("second", 5)] {
+            let symbol = format!("tree_sitter_{pack}");
+            let source = dir.path().join(format!("{pack}.c"));
+            // The head of a `TSLanguage`: version, symbols, aliases, tokens,
+            // external tokens, states.
+            std::fs::write(
+                &source,
+                format!(
+                    "static const unsigned language[256] = {{14, {kinds}, 0, 0, 0, 7}};\n\
+                     const void *{symbol}(void) {{ return language; }}\n"
+                ),
+            )
+            .unwrap();
+            let library = dir.path().join(format!("{pack}.so"));
+            let built = std::process::Command::new("cc")
+                .args(["-shared", "-fPIC", "-o"])
+                .args([&library, &source])
+                .status()
+                .unwrap();
+            assert!(built.success());
+            let bytes = std::fs::read(&library).unwrap();
+            let file = std::fs::File::open(&library).unwrap();
+            let language =
+                super::load_library_no_toctou(pack, &symbol, &library, &file, &bytes, kinds, 7)
+                    .unwrap();
+            assert_eq!(language.node_kind_count(), kinds, "{pack}");
         }
     }
 }

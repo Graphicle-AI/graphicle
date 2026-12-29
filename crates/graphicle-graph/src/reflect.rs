@@ -13,10 +13,8 @@ pub struct ReflectOptions<'a> {
     pub min_corroboration: i64,
 }
 use crate::{
-    Result, decimal_data, fsutil, python_compat,
-    python_datetime::DateTime,
-    python_json,
-    stored_paths::{self, Home},
+    Result, decimal_data, fsutil, python_compat, python_datetime::DateTime, python_json,
+    stored_paths,
 };
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -80,9 +78,33 @@ fn parent(path: &Path) -> &Path {
         .unwrap_or(Path::new("."))
 }
 /// The text of a file in the output folder (or one the user names), never
-/// read through a link to another machine (GHSA-g6c9-j4vm-mwq4).
+/// read through a link to another machine (GHSA-g6c9-j4vm-mwq4), FIFO, or
+/// oversized file.
 fn read_text(path: &Path) -> std::io::Result<String> {
-    let text = String::from_utf8(fsutil::read_chosen(path)?)
+    use std::io::Read;
+    if fsutil::chosen_folder_leads_away(path) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "path leads away from this machine",
+        ));
+    }
+    let file = fsutil::open_local(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    let limit = crate::security::MAX_TEXT_BYTES as u64;
+    let mut raw = Vec::new();
+    file.take(limit + 1).read_to_end(&mut raw)?;
+    if raw.len() as u64 > limit {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("larger than {limit} bytes"),
+        ));
+    }
+    let text = String::from_utf8(raw)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     Ok(text.replace("\r\n", "\n").replace('\r', "\n"))
 }
@@ -806,16 +828,111 @@ pub fn resolve_canonical_id(
         .filter(|v| v.len() == 1)
         .map(|v| v[0].clone())
 }
-/// The file the stored `source` of a node of `graph` names, when it is there.
-/// The graph, its `.graphicle_root` and its learning sidecar can come with the
-/// repository: a source or a folder on another machine than the graph's is
-/// not looked at (GHSA-g6c9-j4vm-mwq4).
+/// The file the stored `source` of a node of `graph` names, confined inside
+/// [`crate::sections::section_root`]. Paths escaping `section_root` (via `..`,
+/// out-of-root absolute paths, or links), cross-platform absolute paths,
+/// sensitive files, and links reaching another machine are refused; a share
+/// explicitly chosen by `--graph` (`Home::admits`) stays confined to its own
+/// root.
 pub fn resolve_source_path(source: &str, graph: &Path) -> Option<PathBuf> {
     if source.is_empty() {
         return None;
     }
+    let home = stored_paths::Home::of(parent(graph));
+    let rel = Path::new(source);
+    if !home.admits(rel) {
+        return None;
+    }
+    let unc_admitted = fsutil::is_unc_like(rel);
+    if rel
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+        || source.split(['/', '\\']).any(|part| part == "..")
+        || (!unc_admitted
+            && !rel.is_absolute()
+            && (crate::paths::is_absolute_any_platform(Some(source))
+                || rel.components().any(|c| {
+                    matches!(
+                        c,
+                        std::path::Component::RootDir | std::path::Component::Prefix(_)
+                    )
+                })))
+    {
+        return None;
+    }
+    if !rel.is_absolute() && crate::detect_types::is_sensitive(rel) {
+        return None;
+    }
+    let root = crate::sections::section_root(graph);
+    if !home.admits(&root) {
+        return None;
+    }
+    let canon_root = if fsutil::is_unc_like(&root) {
+        fsutil::resolve_missing(&root).ok()?
+    } else {
+        root.canonicalize().ok()?
+    };
+    if !home.admits(&canon_root) {
+        return None;
+    }
+    let joined = if unc_admitted || rel.is_absolute() {
+        rel.to_path_buf()
+    } else {
+        canon_root.join(rel)
+    };
+    if !home.may_follow(&joined) {
+        return None;
+    }
+    let resolved = if fsutil::is_unc_like(&joined) {
+        fsutil::resolve_missing(&joined).ok()?
+    } else {
+        joined.canonicalize().ok()?
+    };
+    let canon_root_cmp = canon_root.canonicalize().unwrap_or(canon_root);
+    let resolved_cmp = resolved.canonicalize().unwrap_or_else(|_| resolved.clone());
+    if !home.admits(&resolved)
+        || (!unc_admitted && !fsutil::path_starts_with(&resolved_cmp, &canon_root_cmp))
+    {
+        return None;
+    }
+    if unc_admitted {
+        if crate::detect_types::is_sensitive(&resolved_cmp) {
+            return None;
+        }
+    } else {
+        let resolved_rel_owned: PathBuf;
+        let resolved_rel: &Path = match resolved_cmp.strip_prefix(&canon_root_cmp) {
+            Ok(sub) => sub,
+            Err(_) => {
+                resolved_rel_owned = resolved_cmp
+                    .components()
+                    .skip(canon_root_cmp.components().count())
+                    .collect();
+                &resolved_rel_owned
+            }
+        };
+        if crate::detect_types::is_sensitive(resolved_rel) {
+            return None;
+        }
+    }
+    if !home.is_file(&resolved) {
+        return None;
+    }
+    Some(resolved)
+}
+/// The file whose content tells whether a learning is stale: what
+/// [`resolve_source_path`] finds, else the file the source names outside the
+/// project, or below the folder the root marker names. Only its hash is
+/// compared, no text of it is shown.
+fn fingerprinted_file(source: &str, graph: &Path) -> Option<PathBuf> {
+    if source.is_empty() {
+        return None;
+    }
+    if let Some(path) = resolve_source_path(source, graph) {
+        return Some(path);
+    }
     let output = parent(graph);
-    let home = Home::of(output);
+    let home = stored_paths::Home::of(output);
     let path = Path::new(source);
     if !home.admits(path) {
         return None;
@@ -823,31 +940,54 @@ pub fn resolve_source_path(source: &str, graph: &Path) -> Option<PathBuf> {
     if path.is_absolute() {
         return home.is_file(path).then(|| path.to_path_buf());
     }
-    let mut candidates = Vec::new();
-    candidates.extend(stored_paths::root_marker(output));
-    if output.file_name().is_some_and(|s| {
-        s == crate::paths::DEFAULT_OUT_DIR || s == crate::paths::OUT_DIR_NAME.as_str()
-    }) {
-        candidates.extend([parent(output).to_path_buf(), output.to_path_buf()]);
-    } else {
-        candidates.extend([output.to_path_buf(), parent(output).to_path_buf()]);
-    }
-    candidates.push(PathBuf::from("."));
-    let mut seen = BTreeSet::new();
-    for base in candidates {
-        if seen.insert(fsutil::path_string(&base)) {
-            let candidate = base.join(path);
-            if home.is_file(&candidate) {
-                return Some(candidate);
-            }
-        }
-    }
-    None
+    [
+        stored_paths::root_marker(output),
+        Some(parent(output).to_path_buf()),
+        Some(output.to_path_buf()),
+        Some(PathBuf::from(".")),
+    ]
+    .into_iter()
+    .flatten()
+    .map(|base| base.join(path))
+    .find(|candidate| home.is_file(candidate))
 }
 pub fn content_hash(path: &Path) -> String {
-    fsutil::read_chosen(path)
-        .map(|bytes| format!("{:x}", Sha256::digest(bytes)))
-        .unwrap_or_default()
+    use std::io::Read;
+    if fsutil::chosen_folder_leads_away(path) {
+        return String::new();
+    }
+    let limit = crate::security::MAX_TEXT_BYTES as u64;
+    if fsutil::is_unc_like(path) {
+        return fsutil::read_chosen(path)
+            .ok()
+            .filter(|bytes| bytes.len() as u64 <= limit)
+            .map(|bytes| format!("{:x}", Sha256::digest(bytes)))
+            .unwrap_or_default();
+    }
+    let Ok(file) = fsutil::open_local(path) else {
+        return String::new();
+    };
+    if !file.metadata().is_ok_and(|m| m.is_file()) {
+        return String::new();
+    }
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 65536];
+    let mut total = 0u64;
+    let mut reader = file.take(limit + 1);
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                total += n as u64;
+                if total > limit {
+                    return String::new();
+                }
+                hasher.update(&buf[..n]);
+            }
+            Err(_) => return String::new(),
+        }
+    }
+    format!("{:x}", hasher.finalize())
 }
 pub fn code_fingerprint(node: Option<&Value>, graph: &Path) -> Result<String> {
     let Some(node) = node.filter(|n| truthy(n)) else {
@@ -856,7 +996,7 @@ pub fn code_fingerprint(node: Option<&Value>, graph: &Path) -> Result<String> {
     let node = object(node)?;
     let source = field(node, "source_file");
     let source = if truthy(source) { text(source)? } else { "" };
-    Ok(resolve_source_path(source, graph)
+    Ok(fingerprinted_file(source, graph)
         .map(|p| content_hash(&p))
         .unwrap_or_default())
 }
@@ -966,7 +1106,7 @@ pub fn is_stale(entry: &Map<String, Value>, graph: &Path) -> Result<bool> {
     if !truthy(source) {
         return Ok(false);
     }
-    let Some(path) = resolve_source_path(text(source)?, graph) else {
+    let Some(path) = fingerprinted_file(text(source)?, graph) else {
         return Ok(true);
     };
     let stored = field(entry, "code_fingerprint");

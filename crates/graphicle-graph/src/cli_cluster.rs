@@ -106,8 +106,15 @@ pub fn run(command: &str, a: &Args, out: &mut Output) -> Result<()> {
     fs::create_dir_all(&dir).map_err(crate::Error::from)?;
     let lp = dir.join(".graphicle_labels.json");
     let sigp = dir.join(".graphicle_labels.json.sig");
-    let saved = crate::install_fs::json_like(&lp);
-    let sigs = crate::install_fs::json_like(&sigp);
+    let read_sidecar = |p: &Path| -> Value {
+        crate::fsutil::read_local_bounded(p, 16 * 1024 * 1024)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            .filter(Value::is_object)
+            .unwrap_or_else(|| json!({}))
+    };
+    let saved = read_sidecar(&lp);
+    let sigs = read_sidecar(&sigp);
     let current = cluster::community_member_sigs(&comm);
     let hubs = cluster::label_communities_by_hub(&g, &comm);
     let mut labels = json!({});

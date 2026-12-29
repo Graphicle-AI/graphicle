@@ -394,6 +394,29 @@ pub fn open_url_command(url: &str) -> Option<Command> {
     Some(command)
 }
 
+#[cfg(windows)]
+pub fn open_handoff_file_command(url: &str) -> Option<Command> {
+    use std::os::windows::process::CommandExt;
+    let parsed = url::Url::parse(url).ok()?;
+    let refused = |c: char| matches!(c, '"' | '%' | '!') || c.is_control();
+    if parsed.scheme() != "file" || url.chars().any(refused) {
+        return None;
+    }
+    let path = parsed.to_file_path().ok()?;
+    let file_name = path.file_name()?.to_str()?;
+    let parent_name = path.parent()?.file_name()?.to_str()?;
+    if parent_name != "browser-handoff"
+        || !file_name.starts_with("handoff-")
+        || !file_name.ends_with(".html")
+    {
+        return None;
+    }
+    let mut command = program("cmd");
+    command.raw_arg(format!("/d /c start \"\" \"{url}\""));
+    no_window(&mut command);
+    Some(command)
+}
+
 /// Whether the other end `peer` of a connection to `server`, both on this
 /// computer, belongs to another account than this process's, as far as the
 /// system tells. Linux lists the account of every socket; elsewhere, and for

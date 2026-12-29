@@ -577,41 +577,109 @@ pub(crate) fn resolve_viz_show_hulls(
         }
     }
 }
-pub(crate) fn graph_root_for(gp: &Path) -> std::path::PathBuf {
-    let parent = gp.parent().unwrap_or(Path::new(""));
-    // The marker can come with the repository: one that names another machine
-    // than the output folder's is not looked at (GHSA-g6c9-j4vm-mwq4).
-    if let Some(root) = stored_paths::root_marker(parent)
-        && root.is_absolute()
-        && let Ok(resolved) = crate::fsutil::resolve_missing(&root)
-        && stored_paths::Home::of(parent).is_dir(&resolved)
-    {
-        return resolved;
+/// What the root marker `marker` says: a regular file, no link, of at most
+/// 4096 bytes.
+pub(crate) fn root_marker_text(marker: &Path) -> Option<String> {
+    use std::io::Read;
+    let file = crate::fsutil::open_no_follow(marker).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
     }
+    let mut bytes = Vec::new();
+    file.take(4097).read_to_end(&mut bytes).ok()?;
+    if bytes.len() > 4096 {
+        return None;
+    }
+    let text = std::str::from_utf8(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes))
+        .ok()?
+        .trim();
+    (!text.is_empty()).then(|| text.to_owned())
+}
+pub(crate) fn read_confined_root_marker(marker: &Path, ceiling: &Path) -> Option<PathBuf> {
+    if !crate::fsutil::may_follow(marker) {
+        return None;
+    }
+    let text = root_marker_text(marker)?;
+    if crate::fsutil::is_unc_like(Path::new(&text)) {
+        return None;
+    }
+    let ceiling = if ceiling.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        ceiling
+    };
+    if crate::fsutil::is_unc_like(ceiling) {
+        return None;
+    }
+    let ceiling = ceiling.canonicalize().ok()?;
+    if crate::fsutil::is_unc_like(&ceiling) {
+        return None;
+    }
+    let joined = ceiling.join(text);
+    if !crate::fsutil::may_follow(&joined) {
+        return None;
+    }
+    let candidate = joined.canonicalize().ok()?;
+    if crate::fsutil::is_unc_like(&candidate) {
+        return None;
+    }
+    (candidate.is_dir() && crate::fsutil::path_starts_with(&candidate, &ceiling))
+        .then(|| crate::fsutil::plain(&candidate))
+}
+
+/// The project whose own output folder holds the graph `gp`:
+/// `<project>/.graphicle/graph.json`, by the configured relative output path.
+/// None when the graph lies in a folder the user chose elsewhere.
+pub(crate) fn project_of_output(gp: &Path) -> Option<PathBuf> {
+    let parent = gp
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
     let output = Path::new(paths::OUT_DIR.as_str());
     let parts: Vec<_> = output
         .components()
         .filter(|c| !matches!(c, std::path::Component::CurDir))
         .collect();
-    if !parts.is_empty()
-        && !output.is_absolute()
-        && !parts
+    if parts.is_empty()
+        || output.is_absolute()
+        || parts
             .iter()
             .any(|c| matches!(c, std::path::Component::ParentDir))
     {
-        let mine: Vec<_> = parent
-            .components()
-            .filter(|c| !matches!(c, std::path::Component::CurDir))
-            .collect();
-        if mine.len() >= parts.len() && mine[mine.len() - parts.len()..] == parts[..] {
-            let mut root = parent;
-            for _ in 0..parts.len() {
-                root = root.parent().unwrap_or(Path::new(""));
-            }
-            return root.to_path_buf();
-        }
+        return None;
     }
-    parent.to_path_buf()
+    let mine: Vec<_> = parent
+        .components()
+        .filter(|c| !matches!(c, std::path::Component::CurDir))
+        .collect();
+    if mine.len() < parts.len() || mine[mine.len() - parts.len()..] != parts[..] {
+        return None;
+    }
+    let mut root = parent;
+    for _ in 0..parts.len() {
+        root = root.parent().unwrap_or(Path::new(""));
+    }
+    Some(if root.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        root.to_path_buf()
+    })
+}
+
+pub(crate) fn graph_root_for(gp: &Path) -> std::path::PathBuf {
+    let parent = gp
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    // The marker can come with the repository: one that names another machine
+    // than the output folder's is not looked at (GHSA-g6c9-j4vm-mwq4). What
+    // prints source text asks `sections::section_root`, which is stricter.
+    if let Some(root) = stored_paths::root_marker(parent) {
+        return root;
+    }
+    let default_root = project_of_output(gp).unwrap_or_else(|| parent.to_path_buf());
+    read_confined_root_marker(&parent.join(".graphicle_root"), &default_root)
+        .unwrap_or(default_root)
 }
 pub fn install(command: &str, a: &Args, out: &mut Output) -> Result<()> {
     let generic = ["install", "uninstall"].contains(&command);
@@ -1088,6 +1156,9 @@ pub fn global(a: &Args, out: &mut Output) -> Result<()> {
                 .into_owned()]);
             let tag = a.get("as").unwrap_or(&tags[0]);
             let result = store.add(&p, tag)?;
+            for warning in &store.warnings {
+                out.warn(warning);
+            }
             if result["skipped"] == true {
                 out.line(format!(
                     "'{tag}' unchanged since last add - global graph not modified."
@@ -1109,13 +1180,19 @@ pub fn global(a: &Args, out: &mut Output) -> Result<()> {
         }
         "remove" => {
             let tag = a.require(1, "global remove <tag>")?;
+            let removed = store.remove(tag)?;
+            for warning in &store.warnings {
+                out.warn(warning);
+            }
             out.line(format!(
-                "Removed '{tag}' from global graph ({} nodes pruned).",
-                store.remove(tag)?
+                "Removed '{tag}' from global graph ({removed} nodes pruned).",
             ));
         }
         "list" => {
             let repos = store.list()?;
+            for warning in &store.warnings {
+                out.warn(warning);
+            }
             if repos.as_object().is_none_or(|r| r.is_empty()) {
                 out.line(format!(
                     "Global graph is empty. Use '{} global add' to add a project.",
@@ -1436,6 +1513,9 @@ fn clone_repo(
             dest
         }
     };
+    if crate::fsutil::is_link(&dest) || crate::fsutil::link_points_remote(&dest) {
+        return Err(format!("refusing symlink clone destination: {}", dest.display()).into());
+    }
     let exists = dest.exists();
     let mut cmd;
     if exists {
@@ -1450,7 +1530,14 @@ fn clone_repo(
             }
         };
         cmd = git.command(std::process::Command::new("git"));
-        cmd.args(["pull", "--no-recurse-submodules"]);
+        cmd.args([
+            "-c",
+            "core.symlinks=false",
+            "-c",
+            "filter.lfs.smudge=",
+            "pull",
+            "--no-recurse-submodules",
+        ]);
         if let Some(branch) = branch {
             cmd.args(["origin", "--", branch]);
         }
@@ -1459,16 +1546,28 @@ fn clone_repo(
             fs::create_dir_all(p).map_err(crate::Error::from)?;
         }
         cmd = crate::git_run::for_a_clone();
-        cmd.args(["clone", "--depth", "1"]);
+        cmd.args([
+            "-c",
+            "protocol.file.allow=never",
+            "-c",
+            "core.symlinks=false",
+            "-c",
+            "filter.lfs.smudge=",
+            "clone",
+            "--depth",
+            "1",
+        ]);
         if let Some(branch) = branch {
             cmd.args(["--branch", branch]);
         }
         cmd.arg("--").arg(git_url).arg(&dest);
     }
+    cmd.env("GIT_TERMINAL_PROMPT", "0");
     let r =
         crate::process::capture(&mut cmd, Duration::from_secs(600)).map_err(crate::Error::from)?;
     if !r.success {
-        let e = String::from_utf8_lossy(&r.stderr);
+        let e = crate::security::redact_secrets(&String::from_utf8_lossy(&r.stderr));
+        let e = crate::security::redact_url(&e);
         if !exists {
             return Err(format!("git clone failed:\n{e}").into());
         }
@@ -1486,7 +1585,7 @@ fn clone_repo(
 pub(crate) fn github_clone_target(url: &str) -> Option<(String, String, String)> {
     static GITHUB: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(
-            r"^(?:https?://(?:[^/@\s?#\\]+@)?(?:www\.)?github\.com/|(?:git@)?github\.com:|ssh://(?:git@)?github\.com/)([A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)/([A-Za-z0-9._-]+)$",
+            r"^(?:https://(?:[^/@\s?#\\]+@)?(?:www\.)?github\.com/|(?:git@)?github\.com:|ssh://(?:git@)?github\.com/)([A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)/([A-Za-z0-9._-]+)$",
         )
         .expect("GitHub URL pattern")
     });
@@ -1601,12 +1700,6 @@ mod clone_url_tests {
                 "graphify",
             ),
             (
-                "http://github.com/Graphify-Labs/graphify",
-                "http://github.com/Graphify-Labs/graphify.git",
-                "Graphify-Labs",
-                "graphify",
-            ),
-            (
                 "https://github.com/vercel/next.js.git",
                 "https://github.com/vercel/next.js.git",
                 "vercel",
@@ -1638,6 +1731,59 @@ mod clone_url_tests {
                 Some((git_url.to_string(), owner.to_string(), repo.to_string())),
                 "{url}"
             );
+        }
+        assert_eq!(
+            github_clone_target("http://github.com/Graphify-Labs/graphify"),
+            None
+        );
+    }
+
+    #[test]
+    fn read_confined_root_marker_enforces_size_type_unc_and_ceiling() {
+        let dir = tempfile::tempdir().unwrap();
+        let top = dir.path().canonicalize().unwrap();
+        let proj = top.join("proj");
+        let sub = proj.join("sub");
+        let outside = top.join("outside");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let marker = proj.join(".graphicle/.graphicle_root");
+        std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+
+        let bom_sub = format!("\u{feff}{}\n", sub.display());
+        std::fs::write(&marker, bom_sub).unwrap();
+        assert_eq!(
+            super::read_confined_root_marker(&marker, &proj),
+            Some(sub.clone())
+        );
+
+        std::fs::write(&marker, outside.display().to_string()).unwrap();
+        assert_eq!(super::read_confined_root_marker(&marker, &proj), None);
+
+        let traversal = format!("{}/../outside", proj.display());
+        std::fs::write(&marker, traversal).unwrap();
+        assert_eq!(super::read_confined_root_marker(&marker, &proj), None);
+
+        std::fs::write(&marker, "//server/share/repo").unwrap();
+        assert_eq!(super::read_confined_root_marker(&marker, &proj), None);
+
+        std::fs::write(&marker, "a".repeat(4097)).unwrap();
+        assert_eq!(super::read_confined_root_marker(&marker, &proj), None);
+
+        #[cfg(unix)]
+        {
+            let escaping_link = proj.join("escape_dir");
+            std::os::unix::fs::symlink(&outside, &escaping_link).unwrap();
+            std::fs::write(&marker, "escape_dir").unwrap();
+            assert_eq!(super::read_confined_root_marker(&marker, &proj), None);
+            let _ = std::fs::remove_file(&escaping_link);
+
+            let _ = std::fs::remove_file(&marker);
+            let target = outside.join("real_marker");
+            std::fs::write(&target, sub.display().to_string()).unwrap();
+            std::os::unix::fs::symlink(&target, &marker).unwrap();
+            assert_eq!(super::read_confined_root_marker(&marker, &proj), None);
         }
     }
 

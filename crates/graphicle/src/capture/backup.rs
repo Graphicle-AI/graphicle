@@ -10,6 +10,12 @@ impl Store {
     /// told of it: it holds the turns as they were, also what is masked,
     /// removed or forgotten in the store from then on.
     pub fn backup_before_upgrade(&self) -> Result<PathBuf> {
+        if crate::db::read_only() {
+            return Err(Error::bad(format!(
+                "{}: taking the pre-upgrade backup requires a writable store",
+                crate::db::READ_ONLY_REFUSAL
+            )));
+        }
         let folder = crate::offboard::backup_path(self)?;
         let suffix = folder
             .extension()
@@ -17,9 +23,20 @@ impl Store {
             .unwrap_or("backup")
             .to_string();
         let folder = folder.parent().map(PathBuf::from).unwrap_or_default();
+        match std::fs::symlink_metadata(&folder) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+                return Err(Error::bad(format!(
+                    "Refusing symlinked or non-directory backup folder {}",
+                    folder.display()
+                )));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
         let path = folder.join(format!("graphicle-before-turn-upgrade.{suffix}"));
-        if path.is_file() {
-            return Ok(path);
+        if let Some(existing) = existing_regular_backup(&path)? {
+            return Ok(existing);
         }
         remove_stopped(&folder);
         // Under its own name until it is whole and checked: a stopped backup
@@ -32,7 +49,8 @@ impl Store {
             ))
         })?;
         // The first one stays when two programs take it at once.
-        if std::fs::hard_link(&partial, &path).is_ok() || path.is_file() {
+        if std::fs::hard_link(&partial, &path).is_ok() || existing_regular_backup(&path)?.is_some()
+        {
             let _ = std::fs::remove_file(&partial);
         } else {
             std::fs::rename(&partial, &path)?;
@@ -42,6 +60,19 @@ impl Store {
             path.display()
         );
         Ok(path)
+    }
+}
+
+/// Return `Some(path)` only if `path` exists as a regular non-symlink file.
+fn existing_regular_backup(path: &Path) -> Result<Option<PathBuf>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => Err(Error::bad(format!(
+            "Refusing symlinked or non-regular backup {}",
+            path.display()
+        ))),
+        Ok(_) => Ok(Some(path.to_path_buf())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
     }
 }
 

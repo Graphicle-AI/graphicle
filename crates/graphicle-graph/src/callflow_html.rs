@@ -1133,11 +1133,14 @@ pub fn write_callflow_html(options: &CallflowOptions, now: Option<&str>) -> Resu
         .unwrap_or_else(|| chrono::Utc::now().format("%Y-%m-%d %H:%M UTC").to_string());
     html.push(render(
         "write_callflow_html:1829",
-        &[esc(&get(&meta, "project_name", "Project")), time],
+        &[esc(&get(&meta, "project_name", "Project")), esc(&time)],
     ));
     html.push(s(&ASSETS["closing"]));
     let html = html.join("\n");
     if let Some(parent) = output.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if fsutil::is_unc_like(parent) || !fsutil::may_follow(parent) {
+            return Err("Refusing unsafe callflow HTML output directory".into());
+        }
         std::fs::create_dir_all(parent).map_err(crate::Error::from)?;
     }
     crate::paths::write_output_text(&output, &html).map_err(crate::Error::from)?;

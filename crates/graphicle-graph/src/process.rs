@@ -15,6 +15,8 @@ pub struct Output {
     pub stderr: Vec<u8>,
 }
 
+pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 32 * 1024 * 1024;
+
 pub fn capture(command: &mut Command, timeout: Duration) -> io::Result<Output> {
     capture_with_input(command, timeout, None)
 }
@@ -23,6 +25,15 @@ pub fn capture_with_input(
     command: &mut Command,
     timeout: Duration,
     input: Option<Vec<u8>>,
+) -> io::Result<Output> {
+    capture_with_limit(command, timeout, input, DEFAULT_MAX_OUTPUT_BYTES)
+}
+
+pub fn capture_with_limit(
+    command: &mut Command,
+    timeout: Duration,
+    input: Option<Vec<u8>>,
+    max_bytes: usize,
 ) -> io::Result<Output> {
     #[cfg(unix)]
     {
@@ -42,16 +53,32 @@ pub fn capture_with_input(
         let mut stdin = child.stdin.take().expect("piped stdin");
         std::thread::spawn(move || stdin.write_all(&bytes))
     });
-    // Drain both pipes concurrently, including during the deadline wait.
-    let mut stdout = child.stdout.take().expect("piped stdout");
-    let mut stderr = child.stderr.take().expect("piped stderr");
+    // Drain both pipes concurrently, including during the deadline wait,
+    // capping each stream to `max_bytes` so noisy children cannot OOM us.
+    let stdout = child.stdout.take().expect("piped stdout");
+    let stderr = child.stderr.take().expect("piped stderr");
+    let cap = (max_bytes as u64).saturating_add(1);
     let out = std::thread::spawn(move || {
         let mut bytes = Vec::new();
-        stdout.read_to_end(&mut bytes).map(|_| bytes)
+        stdout.take(cap).read_to_end(&mut bytes)?;
+        if bytes.len() > max_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "subprocess stdout exceeded output byte limit",
+            ));
+        }
+        Ok(bytes)
     });
     let err = std::thread::spawn(move || {
         let mut bytes = Vec::new();
-        stderr.read_to_end(&mut bytes).map(|_| bytes)
+        stderr.take(cap).read_to_end(&mut bytes)?;
+        if bytes.len() > max_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "subprocess stderr exceeded output byte limit",
+            ));
+        }
+        Ok(bytes)
     });
     let status = child.wait_timeout(timeout);
     if !matches!(status, Ok(Some(_))) {
@@ -144,5 +171,15 @@ mod tests {
             io::ErrorKind::TimedOut
         );
         assert!(started.elapsed() < Duration::from_secs(2));
+        let capped = capture_with_limit(
+            Command::new("/bin/sh").args([
+                "-c",
+                "i=0; while [ $i -lt 500 ]; do echo 0123456789abcdef; i=$((i+1)); done",
+            ]),
+            Duration::from_secs(5),
+            None,
+            1024,
+        );
+        assert_eq!(capped.err().unwrap().kind(), io::ErrorKind::InvalidData);
     }
 }

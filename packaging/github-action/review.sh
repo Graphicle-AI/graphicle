@@ -21,6 +21,7 @@ if ! [[ "$BUDGET" =~ ^[0-9]+$ ]] || ! [[ "$MAX_COMMENTS" =~ ^[0-9]+$ ]]; then
 fi
 
 export GRAPHICLE_NO_UPDATE_NOTIFIER=1
+export GRAPHICLE_IGNORE_DB_PROFILES=1
 data="${RUNNER_TEMP}/graphicle-data"
 config="${RUNNER_TEMP}/graphicle-models.json"
 review="${RUNNER_TEMP}/graphicle-review.json"
@@ -32,7 +33,7 @@ graphicle_ config set models.meta.output_limit 16000 > /dev/null
 graphicle_ config set models.meta.max_cost_per_call "$MAX_COST" > /dev/null
 
 graphicle_ sync . --quiet
-graphicle_ review --base "$BASE_SHA" --head "$HEAD_SHA" --format github \
+graphicle_ review --model meta --base "$BASE_SHA" --head "$HEAD_SHA" --format github \
   --budget "$BUDGET" --max-comments "$MAX_COMMENTS" > "$review"
 
 echo "comments=$(jq '.comments | length' "$review")" >> "$GITHUB_OUTPUT"

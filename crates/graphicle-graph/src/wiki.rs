@@ -475,7 +475,7 @@ pub fn to_wiki(
     cohesion: &Map<String, Value>,
     gods: &[Value],
 ) -> Result<(usize, Vec<String>)> {
-    std::fs::create_dir_all(out).map_err(crate::Error::from)?;
+    crate::paths::ensure_real_dir(out).map_err(crate::Error::from)?;
     let raw = object(raw_communities)?;
     if raw.is_empty() {
         return Err(format!("communities dict is empty — refusing to clear wiki/. Run `{0} extract .` or `{0} cluster-only .` first.", crate::cli::program()).into());
@@ -616,8 +616,18 @@ pub fn to_wiki(
         .into_iter()
         .map(|name| (crate::dedup_strings::casefold(name), name))
         .collect();
+    if std::fs::symlink_metadata(out).is_ok_and(|m| m.file_type().is_symlink() || !m.is_dir()) {
+        return Err(format!(
+            "refusing symlink or non-directory wiki output: {}",
+            out.display()
+        )
+        .into());
+    }
     let entries = std::fs::read_dir(out)?.collect::<std::io::Result<Vec<_>>>()?;
     for entry in entries {
+        if !entry.file_type().is_ok_and(|t| t.is_file()) {
+            continue;
+        }
         let name = entry.file_name();
         let name = name.to_string_lossy();
         if !name.ends_with(".md") {
@@ -628,20 +638,36 @@ pub fn to_wiki(
         if produced.contains(name.as_ref()) {
             continue;
         }
+        let entry_path = out.join(entry.file_name());
+        if !std::fs::symlink_metadata(&entry_path)
+            .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+        {
+            continue;
+        }
         // Only an earlier run's article: a note of the user's stays, where
         // upstream removes every other `.md` file of the folder.
-        if !is_article(&entry.path()) {
+        if !is_article(&entry_path) {
             continue;
         }
         match produced_by_fold.get(&crate::dedup_strings::casefold(&name)) {
-            None => std::fs::remove_file(entry.path())?,
+            None => std::fs::remove_file(&entry_path)?,
             Some(wanted) if wanted.as_str() != name => {
                 let target = out.join(wanted.as_str());
-                if target.exists() && !same_entry(&target, &entry.path()) {
-                    std::fs::remove_file(entry.path())?;
+                if !crate::fsutil::is_link(&target)
+                    && target.exists()
+                    && !same_entry(&target, &entry_path)
+                {
+                    std::fs::remove_file(&entry_path)?;
                 } else {
-                    let temp = out.join(format!(".{wanted}.case-tmp"));
-                    std::fs::rename(entry.path(), &temp)?;
+                    let temp = out.join(format!(
+                        ".{wanted}.{}.{}.case-tmp",
+                        std::process::id(),
+                        rand::random::<u64>()
+                    ));
+                    if crate::fsutil::is_link(&temp) {
+                        std::fs::remove_file(&temp)?;
+                    }
+                    std::fs::rename(&entry_path, &temp)?;
                     std::fs::rename(&temp, &target)?;
                 }
             }
@@ -665,13 +691,21 @@ fn same_entry(a: &Path, b: &Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        match (std::fs::metadata(a), std::fs::metadata(b)) {
-            (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+        match (std::fs::symlink_metadata(a), std::fs::symlink_metadata(b)) {
+            (Ok(a), Ok(b)) => {
+                !a.file_type().is_symlink()
+                    && !b.file_type().is_symlink()
+                    && a.dev() == b.dev()
+                    && a.ino() == b.ino()
+            }
             _ => false,
         }
     }
     #[cfg(not(unix))]
     {
+        if crate::fsutil::is_link(a) || crate::fsutil::is_link(b) {
+            return false;
+        }
         match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
             (Ok(a), Ok(b)) => a == b,
             _ => false,

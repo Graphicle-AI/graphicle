@@ -16,11 +16,10 @@ pub fn client(
     configure: impl Fn(reqwest::ClientBuilder) -> reqwest::ClientBuilder,
 ) -> reqwest::Result<reqwest::Client> {
     let builder = || {
-        proxies(&environment)
-            .into_iter()
-            .fold(reqwest::Client::builder(), |builder, proxy| {
-                builder.proxy(proxy)
-            })
+        proxies(&environment).into_iter().fold(
+            reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()),
+            |builder, proxy| builder.proxy(proxy),
+        )
     };
     configure(builder())
         .build()
@@ -32,11 +31,10 @@ pub fn blocking_client(
     configure: impl Fn(reqwest::blocking::ClientBuilder) -> reqwest::blocking::ClientBuilder,
 ) -> reqwest::Result<reqwest::blocking::Client> {
     let builder = || {
-        proxies(&environment)
-            .into_iter()
-            .fold(reqwest::blocking::Client::builder(), |builder, proxy| {
-                builder.proxy(proxy)
-            })
+        proxies(&environment).into_iter().fold(
+            reqwest::blocking::Client::builder().redirect(reqwest::redirect::Policy::none()),
+            |builder, proxy| builder.proxy(proxy),
+        )
     };
     configure(builder())
         .build()

@@ -46,6 +46,9 @@ pub struct Scratch {
 impl Scratch {
     /// A new, empty scratch schema.
     pub fn new() -> Result<Self> {
+        if crate::db::read_only() {
+            return Err(crate::db::Error::Other(crate::db::READ_ONLY_REFUSAL.into()).into());
+        }
         let settings = Settings::from_environment()?;
         let schema = format!("g_{}", &uuid::Uuid::new_v4().simple().to_string()[..24]);
         // Marked as scratch with its creation time, so that one a crash
@@ -54,14 +57,37 @@ impl Scratch {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
+        struct SchemaGuard<'a> {
+            settings: &'a Settings,
+            schema: String,
+            armed: bool,
+        }
+        impl Drop for SchemaGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    let _ = crate::db::admin(
+                        self.settings,
+                        &format!("DROP SCHEMA IF EXISTS \"{}\" CASCADE", self.schema),
+                    );
+                }
+            }
+        }
         crate::db::admin(
             &settings,
             &format!(
                 "CREATE SCHEMA \"{schema}\"; COMMENT ON SCHEMA \"{schema}\" IS 'graphicle scratch {now}'"
             ),
         )?;
+        let mut guard = SchemaGuard {
+            settings: &settings,
+            schema: schema.clone(),
+            armed: true,
+        };
         let database = Database::open(&settings, &schema)?;
-        let _ = drop_stale_scratch(&database.connect()?, now);
+        if let Err(error) = drop_stale_scratch(&database.connect()?, now) {
+            eprintln!("graphicle: could not clean stale scratch schemas: {error}");
+        }
+        guard.armed = false;
         Ok(Self {
             database,
             tables: None,
@@ -75,8 +101,10 @@ impl Scratch {
 
 impl Drop for Scratch {
     fn drop(&mut self) {
-        if self.copy.is_none() {
-            let _ = self.database.drop_schema();
+        if self.copy.is_none()
+            && let Err(error) = self.database.drop_schema()
+        {
+            eprintln!("graphicle: could not drop scratch schema: {error}");
         }
     }
 }
@@ -131,7 +159,7 @@ fn plain_name(name: &str) -> bool {
 }
 
 /// One line of an archive, at most 1 MiB, hashed unless it is the trailer.
-fn read_line_bounded(input: &mut BufReader<std::fs::File>, line: &mut String) -> Result<usize> {
+fn read_line_bounded<R: Read>(input: &mut BufReader<R>, line: &mut String) -> Result<usize> {
     line.clear();
     let n = input.by_ref().take(1 << 20).read_line(line)?;
     if n >= 1 << 20 && !line.ends_with('\n') {
@@ -541,19 +569,144 @@ fn plain_section(section: &Section) -> bool {
         && section.types.iter().all(|t| allowed_type(t).is_some())
 }
 
+fn open_archive_file(path: &Path) -> Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(Error::bad("This is not a valid Graphicle store backup"));
+    }
+    Ok(file)
+}
+
+/// An archive opened once (`O_NOFOLLOW` on Unix), verified before anything is
+/// created, and held open so [`Self::load_into`] rewinds and streams it
+/// without closing the descriptor or re-hashing separately.
+pub(crate) struct VerifiedArchive {
+    file: std::fs::File,
+    summary: Value,
+    tables: BTreeSet<String>,
+}
+
+impl VerifiedArchive {
+    pub(crate) fn open(path: &Path) -> Result<Self> {
+        let mut file = open_archive_file(path)?;
+        let mut tables = BTreeSet::new();
+        let summary = read_from(&mut file, |section, _| {
+            if !plain_section(section) {
+                return Err(Error::bad(format!(
+                    "The backup's table {} has a name or column type this version of Graphicle does not load",
+                    section.table
+                )));
+            }
+            tables.insert(section.table.clone());
+            Ok(())
+        })?;
+        Ok(Self {
+            file,
+            summary,
+            tables,
+        })
+    }
+
+    pub(crate) fn load_into(mut self, db: &mut Connection) -> Result<(Value, BTreeSet<String>)> {
+        let present: BTreeMap<String, Table> = tables(db)?
+            .into_iter()
+            .map(|t| (t.name.clone(), t))
+            .collect();
+        let tx = db.transaction()?;
+        // Rows are copied as they are: the projection-group triggers, which
+        // mark a group stale on any other write, stay out of it.
+        tx.execute_batch("SET LOCAL graphicle.projecting = 'on'")?;
+        let names: Vec<String> = present.keys().map(|n| qualified(&tx, n)).collect();
+        if !names.is_empty() {
+            tx.execute_batch(&format!("TRUNCATE {} CASCADE", names.join(",")))?;
+        }
+        let mut loaded = 0usize;
+        read_from(&mut self.file, |section, rows| {
+            // Names come from the file: only plain identifiers, never
+            // PostgreSQL's own, and always in this schema.
+            if !plain_name(&section.table) || !section.columns.iter().all(|c| plain_name(c)) {
+                return Err(Error::bad("This is not a valid Graphicle store backup"));
+            }
+            let columns: Vec<String> = match present.get(&section.table) {
+                Some(table) => {
+                    let columns: Vec<String> = section
+                        .columns
+                        .iter()
+                        .filter(|c| table.columns.contains(c))
+                        .map(|c| quote(c))
+                        .collect();
+                    if columns.len() != section.columns.len() {
+                        return Err(Error::bad(format!(
+                            "The backup's table {} has columns this store lacks",
+                            section.table
+                        )));
+                    }
+                    columns
+                }
+                // A table this program does not create (an edition's): kept,
+                // as a store keeps every table, with the columns and types
+                // the backup gives.
+                None => {
+                    let types: Vec<String> = section
+                        .types
+                        .iter()
+                        .filter_map(|t| allowed_type(t))
+                        .collect();
+                    if section.types.len() != section.columns.len()
+                        || types.len() != section.types.len()
+                    {
+                        return Err(Error::bad(format!(
+                            "The backup has table {} that this version of Graphicle does not know",
+                            section.table
+                        )));
+                    }
+                    // Only the allowed type's own name reaches the statement.
+                    let definition: Vec<String> = section
+                        .columns
+                        .iter()
+                        .zip(&types)
+                        .map(|(c, t)| format!("{} {t}", quote(c)))
+                        .collect();
+                    tx.execute_batch(&format!(
+                        "CREATE TABLE {} ({})",
+                        qualified(&tx, &section.table),
+                        definition.join(",")
+                    ))?;
+                    section.columns.iter().map(|c| quote(c)).collect()
+                }
+            };
+            tx.copy_in(
+                &format!(
+                    "COPY {} ({}) FROM STDIN",
+                    qualified(&tx, &section.table),
+                    columns.join(",")
+                ),
+                rows,
+            )?;
+            loaded += 1;
+            Ok(())
+        })?;
+        reset_identities(&tx)?;
+        tx.commit()?;
+        Ok((
+            json!({"tables":loaded,"rows":self.summary["rows"],"sha256":self.summary["sha256"]}),
+            self.tables,
+        ))
+    }
+}
+
 /// Check the whole archive at `path` before anything is created from it:
 /// its digest, and that every table has plain names and allowed column
 /// types ([`ALLOWED_TYPES`]).
 pub fn verify(path: &Path) -> Result<Value> {
-    read(path, |section, _| {
-        if !plain_section(section) {
-            return Err(Error::bad(format!(
-                "The backup's table {} has a name or column type this version of Graphicle does not load",
-                section.table
-            )));
-        }
-        Ok(())
-    })
+    Ok(VerifiedArchive::open(path)?.summary)
 }
 
 /// Read an archive front to back, handing each table's rows to `table` as
@@ -561,14 +714,23 @@ pub fn verify(path: &Path) -> Result<Value> {
 /// no-op `table`, this is the integrity check.
 pub fn read(
     path: &Path,
+    table: impl FnMut(&Section, &mut (dyn Read + Send)) -> Result<()>,
+) -> Result<Value> {
+    let mut file = open_archive_file(path)?;
+    read_from(&mut file, table)
+}
+
+fn read_from(
+    file: &mut std::fs::File,
     mut table: impl FnMut(&Section, &mut (dyn Read + Send)) -> Result<()>,
 ) -> Result<Value> {
-    let file = std::fs::File::open(path)?;
+    use std::io::Seek;
+    file.seek(std::io::SeekFrom::Start(0))?;
     let mut input = BufReader::new(file);
     let mut hasher = Sha256::new();
     let invalid = || Error::bad("This is not a valid Graphicle store backup");
     let mut line = String::new();
-    let read_line = |input: &mut BufReader<std::fs::File>,
+    let read_line = |input: &mut BufReader<&mut std::fs::File>,
                      hasher: &mut Sha256,
                      line: &mut String|
      -> Result<()> {
@@ -644,25 +806,26 @@ pub fn read(
 }
 
 /// The chunked rows of one table, as a reader.
-struct Chunks<'a> {
-    input: &'a mut BufReader<std::fs::File>,
+struct Chunks<'a, R: Read> {
+    input: &'a mut BufReader<R>,
     hasher: &'a mut Sha256,
     left: usize,
     done: bool,
     rows: u64,
 }
 
-impl Read for Chunks<'_> {
+impl<R: Read> Read for Chunks<'_, R> {
     fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
         if self.done {
             return Ok(0);
         }
         if self.left == 0 {
             let mut line = String::new();
-            if self.input.read_line(&mut line)? == 0 || line.len() > 24 {
+            let n = self.input.by_ref().take(25).read_line(&mut line)?;
+            if n == 0 || line.len() > 24 || !line.ends_with('\n') {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
-                    "truncated archive",
+                    "truncated or oversized chunk length",
                 ));
             }
             self.hasher.update(line.as_bytes());
@@ -693,89 +856,8 @@ impl Read for Chunks<'_> {
 /// [`open_scratch`]). Tables are emptied first; a table the
 /// archive has and the schema lacks is refused.
 pub fn load(db: &mut Connection, path: &Path) -> Result<Value> {
-    // Check the whole file before changing anything.
-    let checked = verify(path)?;
-    let present: BTreeMap<String, Table> = tables(db)?
-        .into_iter()
-        .map(|t| (t.name.clone(), t))
-        .collect();
-    let tx = db.transaction()?;
-    // Rows are copied as they are: the projection-group triggers, which
-    // mark a group stale on any other write, stay out of it.
-    tx.execute_batch("SET LOCAL graphicle.projecting = 'on'")?;
-    let names: Vec<String> = present.keys().map(|n| qualified(&tx, n)).collect();
-    if !names.is_empty() {
-        tx.execute_batch(&format!("TRUNCATE {} CASCADE", names.join(",")))?;
-    }
-    let mut loaded = 0usize;
-    read(path, |section, rows| {
-        // Names come from the file: only plain identifiers, never
-        // PostgreSQL's own, and always in this schema.
-        if !plain_name(&section.table) || !section.columns.iter().all(|c| plain_name(c)) {
-            return Err(Error::bad("This is not a valid Graphicle store backup"));
-        }
-        let columns: Vec<String> = match present.get(&section.table) {
-            Some(table) => {
-                let columns: Vec<String> = section
-                    .columns
-                    .iter()
-                    .filter(|c| table.columns.contains(c))
-                    .map(|c| quote(c))
-                    .collect();
-                if columns.len() != section.columns.len() {
-                    return Err(Error::bad(format!(
-                        "The backup's table {} has columns this store lacks",
-                        section.table
-                    )));
-                }
-                columns
-            }
-            // A table this program does not create (an edition's): kept,
-            // as a store keeps every table, with the columns and types
-            // the backup gives.
-            None => {
-                let types: Vec<String> = section
-                    .types
-                    .iter()
-                    .filter_map(|t| allowed_type(t))
-                    .collect();
-                if section.types.len() != section.columns.len()
-                    || types.len() != section.types.len()
-                {
-                    return Err(Error::bad(format!(
-                        "The backup has table {} that this version of Graphicle does not know",
-                        section.table
-                    )));
-                }
-                // Only the allowed type's own name reaches the statement.
-                let definition: Vec<String> = section
-                    .columns
-                    .iter()
-                    .zip(&types)
-                    .map(|(c, t)| format!("{} {t}", quote(c)))
-                    .collect();
-                tx.execute_batch(&format!(
-                    "CREATE TABLE {} ({})",
-                    qualified(&tx, &section.table),
-                    definition.join(",")
-                ))?;
-                section.columns.iter().map(|c| quote(c)).collect()
-            }
-        };
-        tx.copy_in(
-            &format!(
-                "COPY {} ({}) FROM STDIN",
-                qualified(&tx, &section.table),
-                columns.join(",")
-            ),
-            rows,
-        )?;
-        loaded += 1;
-        Ok(())
-    })?;
-    reset_identities(&tx)?;
-    tx.commit()?;
-    Ok(json!({"tables":loaded,"rows":checked["rows"],"sha256":checked["sha256"]}))
+    let (summary, _) = VerifiedArchive::open(path)?.load_into(db)?;
+    Ok(summary)
 }
 
 /// Move every identity sequence of the schema past its column's largest
@@ -835,14 +917,13 @@ pub fn open_scratch(path: &Path) -> Result<Scratch> {
             copy: Some(folder),
         });
     }
+    open_scratch_verified(VerifiedArchive::open(path)?)
+}
+
+pub(crate) fn open_scratch_verified(verified: VerifiedArchive) -> Result<Scratch> {
     let mut scratch = Scratch::new()?;
     crate::store::migrate_pool(&scratch.database)?;
-    load(&mut scratch.connect()?, path)?;
-    let mut names = BTreeSet::new();
-    read(path, |section, _| {
-        names.insert(section.table.clone());
-        Ok(())
-    })?;
+    let (_, names) = verified.load_into(&mut scratch.connect()?)?;
     scratch.tables = Some(names);
     Ok(scratch)
 }

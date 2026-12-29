@@ -517,6 +517,14 @@ const TABLES: &[(&str, &str, &str, &[&str])] = &[
 /// includes indexes and free space and is only available per database),
 /// episode count, and the latest `impact.report` wall-clock time.
 pub fn stats(db: &Connection, repository: &str) -> Result<Value> {
+    stats_for(db, None, repository)
+}
+
+fn stats_for(
+    db: &Connection,
+    p: Option<&crate::store::Principal>,
+    repository: &str,
+) -> Result<Value> {
     let mut tables = serde_json::Map::new();
     let mut total_bytes = 0i64;
     for (name, table, filter, columns) in TABLES {
@@ -525,17 +533,74 @@ pub fn stats(db: &Connection, repository: &str) -> Result<Value> {
             .map(|c| format!("coalesce(length({c}),0)"))
             .collect::<Vec<_>>()
             .join("+");
-        let row = one(
-            db,
-            &format!("SELECT count(*) AS rows_, coalesce(sum({lengths}),0)+count(*)*16 AS bytes FROM {table} WHERE {filter}"),
-            [repository],
-        )?
-        .unwrap_or_else(|| json!({"rows_": 0, "bytes": 0}));
-        let bytes = row["bytes"].as_i64().unwrap_or(0);
+        let (rows_count, bytes) = if *table == "gf_cross_edges"
+            && let Some(p) = p
+            && p.role != "owner"
+        {
+            let mut peer_stmt = db.prepare(
+                "SELECT DISTINCT CASE WHEN source_repository_id=?1 THEN target_repository_id ELSE source_repository_id END FROM gf_cross_edges WHERE source_repository_id=?1 OR target_repository_id=?1",
+            )?;
+            let peers: Vec<String> = peer_stmt
+                .query_map([repository], |r| r.get(0))?
+                .collect::<std::result::Result<_, _>>()?;
+            let mut unreadable = Vec::new();
+            for peer in peers {
+                if peer != repository && !crate::graph_projection::repo_readable(db, p, &peer)? {
+                    unreadable.push(peer);
+                }
+            }
+            if unreadable.is_empty() {
+                let row = one(
+                    db,
+                    &format!("SELECT count(*) AS rows_, coalesce(sum({lengths}),0)+count(*)*16 AS bytes FROM {table} WHERE {filter}"),
+                    [repository],
+                )?
+                .unwrap_or_else(|| json!({"rows_": 0, "bytes": 0}));
+                (
+                    row["rows_"].as_i64().unwrap_or(0),
+                    row["bytes"].as_i64().unwrap_or(0),
+                )
+            } else if db.engine() == crate::db::Engine::Sqlite {
+                let blocked = json!(unreadable).to_string();
+                let row = one(
+                    db,
+                    "SELECT count(*) AS rows_, coalesce(sum(coalesce(length(source_episode),0)+coalesce(length(source_node_id),0)+coalesce(length(source_stable_id),0)+coalesce(length(target_episode),0)+coalesce(length(target_node_id),0)+coalesce(length(target_stable_id),0)+coalesce(length(relation),0)+coalesce(length(module_path),0)+coalesce(length(symbol),0)),0)+count(*)*16 AS bytes FROM gf_cross_edges WHERE (source_repository_id=?1 OR target_repository_id=?1) AND source_repository_id NOT IN (SELECT value FROM json_each(?2)) AND target_repository_id NOT IN (SELECT value FROM json_each(?2))",
+                    crate::db::params![repository, blocked],
+                )?
+                .unwrap_or_else(|| json!({"rows_": 0, "bytes": 0}));
+                (
+                    row["rows_"].as_i64().unwrap_or(0),
+                    row["bytes"].as_i64().unwrap_or(0),
+                )
+            } else {
+                let blocked = crate::db::text_array(&unreadable);
+                let row = one(
+                    db,
+                    "SELECT count(*) AS rows_, coalesce(sum(coalesce(length(source_episode),0)+coalesce(length(source_node_id),0)+coalesce(length(source_stable_id),0)+coalesce(length(target_episode),0)+coalesce(length(target_node_id),0)+coalesce(length(target_stable_id),0)+coalesce(length(relation),0)+coalesce(length(module_path),0)+coalesce(length(symbol),0)),0)+count(*)*16 AS bytes FROM gf_cross_edges WHERE (source_repository_id=?1 OR target_repository_id=?1) AND NOT (source_repository_id = ANY(CAST(?2::text AS text[]))) AND NOT (target_repository_id = ANY(CAST(?2::text AS text[])))",
+                    crate::db::params![repository, blocked],
+                )?
+                .unwrap_or_else(|| json!({"rows_": 0, "bytes": 0}));
+                (
+                    row["rows_"].as_i64().unwrap_or(0),
+                    row["bytes"].as_i64().unwrap_or(0),
+                )
+            }
+        } else {
+            let row = one(
+                db,
+                &format!("SELECT count(*) AS rows_, coalesce(sum({lengths}),0)+count(*)*16 AS bytes FROM {table} WHERE {filter}"),
+                [repository],
+            )?
+            .unwrap_or_else(|| json!({"rows_": 0, "bytes": 0}));
+            (
+                row["rows_"].as_i64().unwrap_or(0),
+                row["bytes"].as_i64().unwrap_or(0),
+            )
+        };
         total_bytes += bytes;
         tables.insert(
             name.to_string(),
-            json!({"rows": row["rows_"].as_i64().unwrap_or(0), "content_bytes": bytes}),
+            json!({"rows": rows_count, "content_bytes": bytes}),
         );
     }
     let episodes = one(
@@ -594,58 +659,16 @@ impl Store {
     /// links to projects the caller may not read are not counted, and the
     /// size of the whole database is told to the owner only.
     pub fn graph_stats(&self, workspace: &str, token: &str, repository: &str) -> Result<Value> {
-        self.authorized(workspace, token, "read", |db, p| {
+        self.authorized_read(workspace, token, "read", |db, p| {
             let repository = repo(db, p, repository)?;
             let repository = s(&repository, "id");
-            let mut stats = stats(db, repository)?;
-            let hidden = hidden_cross_edges(db, p, repository)?;
-            for (count, field) in hidden.into_iter().zip(["rows", "content_bytes"]) {
-                let table = &mut stats["tables"]["cross_edges"][field];
-                *table = json!(table.as_i64().unwrap_or(0) - count);
-                if field == "content_bytes" {
-                    stats[field] = json!(stats[field].as_i64().unwrap_or(0) - count);
-                }
-            }
+            let mut stats = stats_for(db, Some(p), repository)?;
             if p.role != "owner" {
                 stats["database_bytes_all_repositories"] = Value::Null;
             }
             Ok(stats)
         })
     }
-}
-
-/// The rows and content bytes, as [`stats`] counts them, of the cross-project
-/// edges between `repository` and projects that `p` may not read.
-fn hidden_cross_edges(
-    db: &Connection,
-    p: &crate::store::Principal,
-    repository: &str,
-) -> Result<[i64; 2]> {
-    let (_, _, _, columns) = TABLES
-        .iter()
-        .find(|(name, ..)| *name == "cross_edges")
-        .expect("the table is listed");
-    let lengths = columns
-        .iter()
-        .map(|c| format!("coalesce(length({c}),0)"))
-        .collect::<Vec<_>>()
-        .join("+");
-    let mut hidden = [0, 0];
-    for row in rows(
-        db,
-        &format!(
-            "SELECT CASE WHEN source_repository_id=?1 THEN target_repository_id ELSE source_repository_id END AS other, \
-             count(*) AS n,sum({lengths})+count(*)*16 AS bytes FROM gf_cross_edges \
-             WHERE source_repository_id=?1 OR target_repository_id=?1 GROUP BY 1"
-        ),
-        [repository],
-    )? {
-        if !crate::graph_projection::repo_readable(db, p, s(&row, "other"))? {
-            hidden[0] += row["n"].as_i64().unwrap_or(0);
-            hidden[1] += row["bytes"].as_i64().unwrap_or(0);
-        }
-    }
-    Ok(hidden)
 }
 
 #[cfg(test)]

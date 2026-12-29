@@ -3,13 +3,22 @@
   "sha256": "228901ce64c2b08feabfeeb687d6eb9450825bb8bd8cdf9caffffb9e7939614a",
   "files": {
     "grammar/parser.c": "622165734714c6e81f70d99d522d78cf98915fdf2b1032f8bb33e775a0b971c0",
-    "grammar/scanner.c": "1209d1107616b470a4292c18d57b56b44990c39792acf7af6ccada0af563dbff",
+    "grammar/scanner.c": "4b3c61f09c1b62f3c359d8657934ce083183f5474285554d3a82868a7fd44cbb",
     "grammar/tree_sitter/parser.h": "a1f6ef161fbaf48a0e10fca90ef5290a062462b307b3898aa562993853b9f80a",
     "grammar/tree_sitter/alloc.h": "b29c1c9fb7cc82f58c84b376df1297d6e2737a1d655fd356db0859e3c29c2fea",
     "grammar/tree_sitter/array.h": "5bdf6ed1a78e3409fd443e085ca967a64c188a5d082aaf7f819bccd53a471c94",
-    "LICENSE": "de2e49529f03d573bc3fa229dc83acfe22c63a5ad1766b289563edfd45b72dea"
+    "LICENSE": "de2e49529f03d573bc3fa229dc83acfe22c63a5ad1766b289563edfd45b72dea",
+    "scanner-hardening.patch": "f45e86b79d8e0a621c99eb567a4e66d455f3991a2f4862f1ade0b8db83a2497c"
   },
-  "note": "tree-sitter-language-pack 0.11.0 bundled R parser (ABI 14).",
+  "note": "tree-sitter-language-pack 0.11.0 bundled R parser (ABI 14). Every file is the archive's except grammar/scanner.c, which carries the patch: the scope stack is saved and restored within the buffer, and a raw string opener that ran to the end of the file unclosed is not searched there again, nor any after 8 such openers.",
+  "patched": {
+    "grammar/scanner.c": {
+      "upstream_sha256": "1209d1107616b470a4292c18d57b56b44990c39792acf7af6ccada0af563dbff",
+      "patch": "scanner-hardening.patch",
+      "patch_sha256": "f45e86b79d8e0a621c99eb567a4e66d455f3991a2f4862f1ade0b8db83a2497c",
+      "patch_source": "written for this repository"
+    }
+  },
   "grammar": {
     "repo": "https://github.com/r-lib/tree-sitter-r",
     "rev": "0e6ef7741712c09dc3ee6e81c42e919820cc65ef"

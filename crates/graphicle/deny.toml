@@ -84,4 +84,5 @@ ignore = [
     { id = "RUSTSEC-2025-0090", reason = "unic-emoji-char via rustpython-parser; no vulnerability" },
     { id = "RUSTSEC-2025-0098", reason = "unic-ucd-version via rustpython-parser; no vulnerability" },
     { id = "RUSTSEC-2025-0100", reason = "unic-ucd-ident via rustpython-parser; no vulnerability" },
+    { id = "RUSTSEC-2026-0543", reason = "chrono 0.4.x (unmaintained notice; no vulnerability, no patched 0.4.x drop-in); used for timestamp/date formatting and parsing" },
 ]

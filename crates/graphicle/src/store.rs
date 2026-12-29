@@ -6,13 +6,19 @@ use crate::db::{
 use crate::{Error, Result, digest, id, integer, native, now, string};
 use serde_json::{Map, Value, json};
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     panic::Location,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, Mutex, OnceLock, PoisonError},
     time::{Duration, Instant},
 };
 use subtle::ConstantTimeEq;
+
+/// Minimum interval between best-effort `last_read_at` flushes per
+/// `(schema, store, workspace, namespace)`.
+const LAST_READ_COALESCE: Duration = Duration::from_secs(60);
+type LastReadKey = (String, PathBuf, String, String);
+static LAST_READ_FLUSHED: OnceLock<Mutex<HashMap<LastReadKey, Instant>>> = OnceLock::new();
 
 /// A write transaction held longer than this is logged with its call site:
 /// every other writer waits for it, up to the 10-second busy timeout.
@@ -286,6 +292,7 @@ pub fn hash(value: &str) -> Result<&str> {
 struct SyncDocument {
     path: String,
     sha: String,
+    bytes: usize,
     analyze: bool,
     chunk: bool,
 }
@@ -293,6 +300,48 @@ struct SyncDocument {
 /// Documents a commit loads, analyses and chunks at a time (at most
 /// [`crate::limits::REQUEST_BYTES`] of text).
 const COMMIT_BATCH_FILES: usize = 512;
+/// Maximum raw text bytes buffered in a single multi-row `INSERT` statement
+/// for `repo_objects`, `repo_parses`, or `repo_chunks`.
+const SYNC_BATCH_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum distinct SHA-256 digests requested per batched `repo_objects` read.
+const BLOB_BATCH_SHAS: usize = 256;
+
+/// Load many `repo_objects` blobs for one repository in batched queries
+/// (`json_each` on SQLite, `ANY(text[])` on PostgreSQL) instead of one
+/// round trip per SHA-256.
+pub(crate) fn blobs_batch(
+    db: &Connection,
+    repository: &str,
+    shas: &[&str],
+) -> Result<std::collections::HashMap<String, String>> {
+    let mut out = std::collections::HashMap::new();
+    if shas.is_empty() {
+        return Ok(out);
+    }
+    let unique: BTreeSet<&str> = shas.iter().copied().collect();
+    let unique: Vec<&str> = unique.into_iter().collect();
+    let sqlite = db.engine() == crate::db::Engine::Sqlite;
+    let query = if sqlite {
+        "SELECT sha256,content FROM repo_objects WHERE repository_id=? AND sha256 IN (SELECT value FROM json_each(?))"
+    } else {
+        "SELECT sha256,content FROM repo_objects WHERE repository_id=? AND sha256 = ANY(CAST(?::text AS text[]))"
+    };
+    let mut stmt = db.prepare_cached(query)?;
+    for chunk in unique.chunks(BLOB_BATCH_SHAS) {
+        let arg = if sqlite {
+            json!(chunk).to_string()
+        } else {
+            crate::db::text_array(chunk)
+        };
+        let mut rows = stmt.query(params![repository, arg])?;
+        while let Some(row) = rows.next()? {
+            let sha: String = row.get(0)?;
+            let content: String = row.get(1)?;
+            out.insert(sha, content);
+        }
+    }
+    Ok(out)
+}
 
 /// The search chunks of `content` at `path`: forty lines each, indexed with
 /// the path's words, the text and the text's words.
@@ -438,7 +487,10 @@ impl Store {
     /// `copy`: a new unfinished store for this command to copy into
     /// ([`Store::create_postgres`]).
     fn open_with(directory: &Path, copy: Option<crate::db::Origin>) -> Result<Self> {
-        if crate::db::read_only() && copy.is_none() {
+        if crate::db::read_only() {
+            if copy.is_some() {
+                return Err(Error::bad(crate::db::READ_ONLY_REFUSAL));
+            }
             return Self::open_read_only(directory);
         }
         let beside_sqlite = copy.is_some();
@@ -521,17 +573,15 @@ impl Store {
     }
 
     /// [`Store::open`] in read-only mode ([`crate::db::read_only`]): the
-    /// SQLite store of `directory` as it is, never created, migrated or
-    /// changed. Its version stamp must be this program's version, so that
-    /// its tables are the ones this program reads; open it once without
-    /// read-only mode to bring it up to date.
+    /// SQLite or PostgreSQL store of `directory` as it is, never created,
+    /// migrated or changed. Its version stamp must be this program's version,
+    /// so that its tables are the ones this program reads; open it once
+    /// without read-only mode to bring it up to date. On PostgreSQL, sessions
+    /// run with `default_transaction_read_only = on` and require only `USAGE`
+    /// on the schema plus `SELECT` on its tables.
     fn open_read_only(directory: &Path) -> Result<Self> {
-        if crate::db::postgres_configured()
-            || crate::db::Database::engine_of(directory) != crate::db::Engine::Sqlite
-        {
-            return Err(Error::bad(
-                "Read-only mode (--read-only, GRAPHICLE_READ_ONLY=1) opens SQLite data folders only",
-            ));
+        if directory.is_symlink() {
+            return Err(Error::bad("Data directory cannot be a symlink"));
         }
         // A folder with no store is named as such before its version is
         // read: it has none, and opening it without --read-only would create
@@ -540,6 +590,15 @@ impl Store {
             return Err(Error::bad(format!(
                 "There is no Graphicle data folder at {}",
                 directory.display()
+            )));
+        }
+        let engine = crate::db::Database::engine_of(directory);
+        if engine == crate::db::Engine::Sqlite && crate::db::postgres_configured() {
+            return Err(Error::bad(format!(
+                "{} holds a SQLite store; copy it into PostgreSQL first with graphicle --data-dir {} import-sqlite, or unset {} to keep using it",
+                directory.display(),
+                directory.display(),
+                crate::db::URL_ENV
             )));
         }
         let ours = env!("CARGO_PKG_VERSION");
@@ -553,15 +612,17 @@ impl Store {
                 )));
             }
         }
-        // An immutable read sees the database file only: commits still in
-        // its write-ahead log (a store another process has open, or one
-        // copied while open) would be missing.
-        let log = directory.join(format!("{}-wal", crate::db::SQLITE_FILE));
-        if std::fs::metadata(&log).is_ok_and(|m| m.len() > 0) {
-            return Err(Error::bad(format!(
-                "Read-only mode reads a store whose write-ahead log is empty; {} holds commits. Close every program using the store, or open it once without --read-only, then try again.",
-                log.display()
-            )));
+        // On SQLite, an immutable read sees the database file only: commits
+        // still in its write-ahead log (a store another process has open, or
+        // one copied while open) would be missing.
+        if engine == crate::db::Engine::Sqlite {
+            let log = directory.join(format!("{}-wal", crate::db::SQLITE_FILE));
+            if std::fs::metadata(&log).is_ok_and(|m| m.len() > 0) {
+                return Err(Error::bad(format!(
+                    "Read-only mode reads a store whose write-ahead log is empty; {} holds commits. Close every program using the store, or open it once without --read-only, then try again.",
+                    log.display()
+                )));
+            }
         }
         let store = Self::existing(directory)?.ok_or_else(|| {
             Error::bad(format!(
@@ -664,6 +725,13 @@ fn run_migrations(db: &Connection) -> Result<()> {
     }
     if !sqlite {
         db.execute_batch(POSTGRES_PARENTS)?;
+        db.execute_batch(
+            "CREATE INDEX IF NOT EXISTS am_work_state_shared ON am_work_state(repository_id,id) WHERE memory_namespace IS NULL;
+             CREATE INDEX IF NOT EXISTS am_work_state_ns ON am_work_state(repository_id,memory_namespace,id) WHERE memory_namespace IS NOT NULL;
+             CREATE INDEX IF NOT EXISTS gf_stale_id_c ON gf_stale(workspace,id COLLATE \"C\");
+             CREATE INDEX IF NOT EXISTS gf_stale_kind_id_c ON gf_stale(workspace,kind,id COLLATE \"C\");
+             CREATE INDEX IF NOT EXISTS gf_dependencies_dep_c ON gf_dependencies(workspace,dependent_kind,dependent_id COLLATE \"C\");",
+        )?;
     }
     crate::memory_scope::migrate(db)?;
     // Each folder's freshness record.
@@ -762,7 +830,11 @@ pub fn migrate_pool(pool: &Arc<crate::db::Database>) -> Result<()> {
         check_reader(&tx)?;
         if !schema_current(&tx, &digest)? {
             let db: &Connection = &tx;
-            db.execute_batch("SET LOCAL client_min_messages = warning")?;
+            // The indexes of a large store can take longer to build than any
+            // one query may run.
+            db.execute_batch(
+                "SET LOCAL client_min_messages = warning; SET LOCAL statement_timeout = 0",
+            )?;
             db.execute_batch(include_str!("functions.sql"))?;
             db.execute_batch(READERS)?;
             db.execute_batch(STORE_SCHEMA)?;
@@ -850,6 +922,68 @@ impl Store {
         transaction.commit()?;
         Ok(value)
     }
+    fn should_flush_last_read(&self, workspace: &str, namespace: &str) -> bool {
+        let key = (
+            self.pool.schema.clone(),
+            self.database.to_path_buf(),
+            workspace.to_owned(),
+            namespace.to_owned(),
+        );
+        let now = Instant::now();
+        let mut map = LAST_READ_FLUSHED
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(last) = map.get(&key)
+            && now.duration_since(*last) < LAST_READ_COALESCE
+        {
+            return false;
+        }
+        if map.len() >= 4096 {
+            map.retain(|_, at| now.duration_since(*at) < LAST_READ_COALESCE);
+            if map.len() >= 4096 {
+                map.clear();
+            }
+        }
+        map.insert(key, now);
+        true
+    }
+    fn clear_last_read_coalesce(&self, workspace: &str, namespace: &str) {
+        if let Some(map) = LAST_READ_FLUSHED.get() {
+            let mut map = map.lock().unwrap_or_else(PoisonError::into_inner);
+            map.remove(&(
+                self.pool.schema.clone(),
+                self.database.to_path_buf(),
+                workspace.to_owned(),
+                namespace.to_owned(),
+            ));
+        }
+    }
+    fn touch_namespace_timestamp(&self, workspace: &str, namespace: &str, permission: &str) {
+        if crate::db::read_only() {
+            return;
+        }
+        if permission == "read" {
+            if !self.should_flush_last_read(workspace, namespace) {
+                return;
+            }
+            let _ = self.counter(|db| {
+                db.execute(
+                    "UPDATE am_memory_namespaces SET last_read_at=? WHERE workspace_id=? AND name=?",
+                    params![now(), workspace, namespace],
+                )?;
+                Ok(())
+            });
+        } else {
+            let _ = self.counter(|db| {
+                db.execute(
+                    "UPDATE am_memory_namespaces SET last_write_at=? WHERE workspace_id=? AND name=?",
+                    params![now(), workspace, namespace],
+                )?;
+                Ok(())
+            });
+        }
+    }
     #[track_caller]
     pub fn authorized<T>(
         &self,
@@ -865,11 +999,13 @@ impl Store {
         let result = self.transaction(|db| {
             let hash = graphicle_memory::text::sha256(token.as_bytes());
             let mut principal = authorize_hash(db, workspace, &hash, permission)?;
-            // On PostgreSQL a namespaced call takes a `FOR KEY SHARE` lock on
-            // its namespace row before `f`: concurrent calls and jobs of the
-            // namespace share it, while `namespace_delete` and `import`
-            // (`FOR UPDATE`) wait for them and block new ones until they
-            // commit. Re-authorizing after the lock catches credentials that
+            // On PostgreSQL, `self.transaction` holds the schema advisory lock
+            // for read-then-write safety, and a namespaced call also takes
+            // `FOR KEY SHARE` on its namespace row so any `FOR UPDATE`
+            // (`namespace_delete` / `import`) waits for every in-flight
+            // namespaced writer (including row-locked writers via
+            // [`Store::authorized_row_locked`]) and blocks new ones until it
+            // commits. Re-authorizing after the lock catches credentials that
             // `erase` revoked while this transaction waited. SQLite already
             // serializes writers through `BEGIN IMMEDIATE`.
             if let Some(bound) = principal.memory_scope().bind() {
@@ -883,20 +1019,53 @@ impl Store {
             f(db, &principal)
         })?;
         if let Some(namespace) = namespace {
-            // `stats` reports when a namespace was last read and written: a
-            // call that only needs `read` (recall over the write path, which
-            // counts what it served) is a read. The timestamp is written after
-            // the commit and is best-effort, so it neither holds a row lock
-            // for the whole request nor turns a successful call into an error.
-            let sql = if permission == "read" {
-                "UPDATE am_memory_namespaces SET last_read_at=? WHERE workspace_id=? AND name=?"
+            self.touch_namespace_timestamp(workspace, &namespace, permission);
+        }
+        Ok(result)
+    }
+    /// Private-namespace write transaction that enforces an intra-namespace cap
+    /// or read-then-write invariant (such as `work_state.write`): on
+    /// PostgreSQL, acquires `FOR NO KEY UPDATE` on `am_memory_namespaces` to
+    /// serialize writers within the same namespace against each other and
+    /// against `FOR UPDATE` (`erase` / `revoke`), without blocking unrelated
+    /// namespaces or shared-scope transactions; shared-scope callers acquire
+    /// the schema advisory lock; SQLite uses `BEGIN IMMEDIATE`.
+    #[track_caller]
+    pub(crate) fn authorized_row_locked_serialized<T>(
+        &self,
+        workspace: &str,
+        token: &str,
+        permission: &str,
+        f: impl FnOnce(&Transaction<'_>, &Principal) -> Result<T>,
+    ) -> Result<T> {
+        if token.len() > 512 {
+            return Err(Error::denied());
+        }
+        if self.engine() == crate::db::Engine::Sqlite {
+            return self.authorized(workspace, token, permission, f);
+        }
+        let mut namespace: Option<String> = None;
+        let result = {
+            let mut db = self.connect()?;
+            let tx = db.row_lock_transaction()?;
+            let hash = graphicle_memory::text::sha256(token.as_bytes());
+            let mut principal = authorize_hash(&tx, workspace, &hash, permission)?;
+            if let Some(bound) = principal.memory_scope().bind() {
+                let bound = bound.to_owned();
+                lock_namespace_for_serialized_write(&tx, workspace, &bound)?;
+                principal = authorize_hash(&tx, workspace, &hash, permission)?;
+                namespace = Some(bound);
             } else {
-                "UPDATE am_memory_namespaces SET last_write_at=? WHERE workspace_id=? AND name=?"
-            };
-            let _ = self.counter(|db| {
-                db.execute(sql, params![now(), workspace, namespace])?;
-                Ok(())
-            });
+                // Shared-scope callers keep the schema-wide write lock.
+                tx.advisory_xact_lock()?;
+                principal = authorize_hash(&tx, workspace, &hash, permission)?;
+            }
+            let value = f(&tx, &principal)?;
+            tx.commit()?;
+            value
+        };
+        if let Some(namespace) = namespace {
+            self.touch_namespace_timestamp(workspace, &namespace, permission);
         }
         Ok(result)
     }
@@ -924,13 +1093,7 @@ impl Store {
             Ok(value)
         })?;
         if let Some(namespace) = namespace {
-            // The timestamp is best-effort; it must never turn a successful
-            // memory read into an error due to a competing telemetry writer.
-            let _=self.counter(|db| {
-                db.execute("UPDATE am_memory_namespaces SET last_read_at=? WHERE workspace_id=? AND name=?",
-                    params![now(),workspace,namespace])?;
-                Ok(())
-            });
+            self.touch_namespace_timestamp(workspace, &namespace, "read");
         }
         Ok(result)
     }
@@ -1068,6 +1231,7 @@ impl Store {
                     self_review = requested_review.unwrap_or(false);
                     db.execute("INSERT INTO am_memory_namespaces(workspace_id,name,self_review,created_at) VALUES(?,?,?,?)",
                         params![workspace,namespace,i64::from(self_review),now()])?;
+                    self.clear_last_read_coalesce(workspace, namespace);
                     require_namespace_reader(db)?;
                 }
             }
@@ -1082,6 +1246,44 @@ impl Store {
     pub fn revoke(&self, workspace: &str, token: &str, credential: &str) -> Result<Value> {
         self.authorized(workspace, token, "admin", |db, _| {
             revoke_credential(db, workspace, credential)
+        })
+    }
+    /// Whether `token` matches an active workspace owner or unrevoked, unexpired
+    /// workspace credential (returns `bool` only, exposing zero credential rows).
+    pub fn verify_any_credential(&self, token: &str) -> Result<bool> {
+        if token.is_empty() || token.len() > 512 {
+            return Ok(false);
+        }
+        let hash = graphicle_memory::text::sha256(token.as_bytes());
+        self.read(|db| {
+            if one(
+                db,
+                "SELECT 1 AS ok FROM workspaces WHERE capability_hash=? LIMIT 1",
+                [&hash],
+            )?
+            .is_some()
+            {
+                return Ok(true);
+            }
+            let Some(row) = one(
+                db,
+                "SELECT revoked_at,expires_at FROM credentials WHERE capability_hash=? LIMIT 1",
+                [&hash],
+            )?
+            else {
+                return Ok(false);
+            };
+            if !row["revoked_at"].is_null() {
+                return Ok(false);
+            }
+            if let Some(expires_at) = row["expires_at"].as_str() {
+                let expired = graphicle_memory::temporal::instant(expires_at)
+                    .map_or(true, |ts| ts <= chrono::Utc::now().fixed_offset());
+                if expired {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
         })
     }
     pub fn register(&self, workspace: &str, token: &str, args: &Value) -> Result<Value> {
@@ -1198,12 +1400,22 @@ impl Store {
                 let projection=crate::jobs::enqueue_projection(db,identifier,p,&snapshot,&metadata)?;
                 return Ok(json!({"snapshot":snapshot,"sync_id":null,"missing":[],"replayed":true,"projection_job":projection}));
             }
-            let mut missing=Vec::new();
-            let mut exists=db.prepare_cached("SELECT EXISTS(SELECT 1 FROM repo_objects WHERE repository_id=? AND sha256=? AND bytes=?)")?;
-            for (name,item) in files.as_object().unwrap() {
-                if !exists.query_row(params![identifier,s(item,"sha256"),item["bytes"].as_i64()],|r|r.get::<_,bool>(0))? {missing.push(name.clone());}
+            let mut existing = std::collections::HashMap::<String, i64>::new();
+            {
+                let mut stmt = db.prepare_cached(
+                    "SELECT sha256,bytes FROM repo_objects WHERE repository_id=?",
+                )?;
+                let mut rows = stmt.query([identifier])?;
+                while let Some(row) = rows.next()? {
+                    existing.insert(row.get::<_, String>(0)?, row.get::<_, i64>(1)?);
+                }
             }
-            drop(exists);
+            let mut missing = Vec::new();
+            for (name, item) in files.as_object().unwrap() {
+                if existing.get(s(item, "sha256")).copied() != item["bytes"].as_i64() {
+                    missing.push(name.clone());
+                }
+            }
             let manifest=graphicle_memory::text::canonical(&files);
             let sync_id=match continued {
                 Some(sync_id)=>{db.execute("UPDATE repo_syncs SET snapshot=?,manifest=?,state='pending' WHERE id=?",params![snapshot,manifest,sync_id])?;sync_id.to_string()}
@@ -1234,7 +1446,9 @@ impl Store {
                 .as_array()
                 .filter(|v| !v.is_empty() && v.len() <= crate::limits::UPLOAD_FILES)
                 .ok_or_else(|| Error::bad("Upload 1–1,000 files"))?;
-            let mut accepted = Vec::new();
+            let mut accepted = Vec::with_capacity(files.len());
+            let mut to_insert: Vec<(String, &str)> = Vec::new();
+            let mut seen_shas = std::collections::HashSet::<String>::new();
             let mut sent = 0usize;
             for file in files {
                 let name = path(string(file, "path", 1000)?)?;
@@ -1254,12 +1468,26 @@ impl Store {
                 {
                     return Err(Error::conflict("Source does not match its manifest"));
                 }
-                db.execute(
-                    "INSERT INTO repo_objects VALUES(?,?,?,?) ON CONFLICT DO NOTHING",
-                    params![identifier, sha, content, content.len()],
-                )?;
+                if seen_shas.insert(sha.clone()) {
+                    to_insert.push((sha, content));
+                }
                 accepted.push(name.to_string());
             }
+            let mut batch = db.batch("INSERT INTO repo_objects VALUES", 4, " ON CONFLICT DO NOTHING");
+            let mut buffered_bytes = 0usize;
+            for (sha, content) in to_insert {
+                if buffered_bytes > 0 && buffered_bytes + content.len() > SYNC_BATCH_BYTES {
+                    batch.flush()?;
+                    buffered_bytes = 0;
+                }
+                buffered_bytes += content.len();
+                batch.push(params![identifier, sha, content, content.len()])?;
+                if buffered_bytes >= SYNC_BATCH_BYTES {
+                    batch.flush()?;
+                    buffered_bytes = 0;
+                }
+            }
+            batch.flush()?;
             let bytes: i64 = db.query_row(
                 "SELECT coalesce(sum(bytes),0) FROM repo_objects WHERE repository_id=?",
                 [identifier],
@@ -1284,12 +1512,16 @@ impl Store {
     /// still searchable as text. Storage, integrity and authorization errors
     /// fail it.
     pub fn sync_commit(&self, workspace: &str, token: &str, args: &Value) -> Result<Value> {
+        if crate::db::read_only() {
+            return Err(crate::db::Error::Other(crate::db::READ_ONLY_REFUSAL.into()).into());
+        }
         let limits = self.limits()?;
         let analysis_limits = limits.analysis_request();
         let limited = graphicle_memory::structure::limited_revision(&limits.analysis());
         let current = [graphicle_memory::structure::REVISION, limited.as_str()];
-        // Plan the commit from a complete authorized snapshot.
-        let (sync, documents) = self.authorized(workspace, token, "collect", |db, p| {
+        // Plan the commit on a read-only snapshot (zero write lock, 3 set
+        // queries instead of 3×N per-file lookups).
+        let (sync, documents) = self.authorized_read(workspace, token, "collect", |db, p| {
             let repository = repo(db, p, string(args, "repository_id", 100)?)?;
             let sync = one(
                 db,
@@ -1308,37 +1540,56 @@ impl Store {
             }
             let manifest: Value = serde_json::from_str(s(&sync, "manifest"))?;
             let identifier = s(&repository, "id");
+            let mut objects = std::collections::HashSet::<String>::new();
+            {
+                let mut stmt = db.prepare_cached(
+                    "SELECT sha256 FROM repo_objects WHERE repository_id=?",
+                )?;
+                let mut rows = stmt.query([identifier])?;
+                while let Some(row) = rows.next()? {
+                    objects.insert(row.get::<_, String>(0)?);
+                }
+            }
+            let mut parsed = std::collections::HashSet::<(String, String)>::new();
+            {
+                let mut stmt = db.prepare_cached(
+                    "SELECT path,sha256 FROM repo_parses WHERE repository_id=? AND revision IN (?,?)",
+                )?;
+                let mut rows = stmt.query(params![identifier, current[0], current[1]])?;
+                while let Some(row) = rows.next()? {
+                    parsed.insert((row.get::<_, String>(0)?, row.get::<_, String>(1)?));
+                }
+            }
+            let mut chunked = std::collections::HashSet::<(String, String)>::new();
+            {
+                let mut stmt = db.prepare_cached(
+                    "SELECT DISTINCT path,sha256 FROM repo_chunks WHERE repository_id=?",
+                )?;
+                let mut rows = stmt.query([identifier])?;
+                while let Some(row) = rows.next()? {
+                    chunked.insert((row.get::<_, String>(0)?, row.get::<_, String>(1)?));
+                }
+            }
             // Analysis and chunking are pure functions of `(path, content)`
             // and keyed by `(path, sha256)` in their tables, so an object
             // whose rows already exist at the current revision is carried
             // over; only new content is verified, loaded and parsed.
             let mut documents: Vec<SyncDocument> = Vec::new();
-            let mut parsed = db.prepare_cached(
-                "SELECT EXISTS(SELECT 1 FROM repo_parses WHERE repository_id=? AND path=? AND sha256=? AND revision IN (?,?))",
-            )?;
-            let mut chunked = db.prepare_cached(
-                "SELECT EXISTS(SELECT 1 FROM repo_chunks WHERE repository_id=? AND path=? AND sha256=?)",
-            )?;
-            let mut exists = db.prepare_cached(
-                "SELECT EXISTS(SELECT 1 FROM repo_objects WHERE repository_id=? AND sha256=?)",
-            )?;
             for (path, item) in manifest
                 .as_object()
                 .ok_or_else(|| Error::bad("Invalid stored manifest"))?
             {
                 let sha = s(item, "sha256");
-                if !exists.query_row(params![identifier, sha], |r| r.get::<_, bool>(0))? {
+                if !objects.contains(sha) {
                     return Err(Error::conflict("Upload missing sources before committing"));
                 }
-                let analyzed: bool = parsed.query_row(
-                    params![identifier, path, sha, current[0], current[1]],
-                    |r| r.get(0),
-                )?;
-                let has_chunks: bool =
-                    chunked.query_row(params![identifier, path, sha], |r| r.get(0))?;
+                let key = (path.clone(), sha.to_string());
+                let analyzed = parsed.contains(&key);
+                let has_chunks = chunked.contains(&key);
                 documents.push(SyncDocument {
-                    path: path.clone(),
-                    sha: sha.to_string(),
+                    path: key.0,
+                    sha: key.1,
+                    bytes: item["bytes"].as_u64().unwrap_or(0) as usize,
                     analyze: !analyzed,
                     chunk: !has_chunks,
                 });
@@ -1348,34 +1599,35 @@ impl Store {
         let work: Vec<&SyncDocument> = documents.iter().filter(|d| d.analyze || d.chunk).collect();
         let mut start = 0;
         while start < work.len() {
-            // Load a batch (integrity checked), then analyse and chunk it
-            // without holding the write lock.
+            let mut end = start;
+            let mut planned_bytes = 0usize;
+            while end < work.len()
+                && end - start < COMMIT_BATCH_FILES
+                && (end == start || planned_bytes < crate::limits::REQUEST_BYTES)
+            {
+                planned_bytes += work[end].bytes;
+                end += 1;
+            }
+            let batch = &work[start..end];
+            // Load a batch in batched queries (integrity checked), then
+            // analyse and chunk it without holding the write lock.
             let contents = self.authorized_read(workspace, token, "collect", |db, p| {
                 let repository = repo(db, p, string(args, "repository_id", 100)?)?;
-                let mut load = db.prepare_cached(
-                    "SELECT content FROM repo_objects WHERE repository_id=? AND sha256=?",
-                )?;
-                let (mut contents, mut bytes) = (Vec::new(), 0);
-                for document in &work[start..] {
-                    if contents.len() == COMMIT_BATCH_FILES || bytes >= crate::limits::REQUEST_BYTES
-                    {
-                        break;
-                    }
-                    let content: String = load
-                        .query_row(params![s(&repository, "id"), document.sha], |r| r.get(0))
-                        .optional()?
-                        .ok_or_else(|| {
-                            Error::conflict("Upload missing sources before committing")
-                        })?;
+                let identifier = s(&repository, "id");
+                let shas: Vec<&str> = batch.iter().map(|d| d.sha.as_str()).collect();
+                let loaded = blobs_batch(db, identifier, &shas)?;
+                let mut contents = Vec::with_capacity(batch.len());
+                for document in batch {
+                    let content = loaded.get(&document.sha).ok_or_else(|| {
+                        Error::conflict("Upload missing sources before committing")
+                    })?;
                     if graphicle_memory::text::sha256(content.as_bytes()) != document.sha {
                         return Err(Error::bad("Source integrity check failed"));
                     }
-                    bytes += content.len();
-                    contents.push(content);
+                    contents.push(content.clone());
                 }
                 Ok(contents)
             })?;
-            let batch = &work[start..start + contents.len()];
             let rows: Vec<_> = batch
                 .iter()
                 .zip(&contents)
@@ -1415,19 +1667,64 @@ impl Store {
                 if state == "aborted" {
                     return Err(Error::conflict("Sync was aborted"));
                 }
-                let mut insert_parse = db.prepare_cached("INSERT INTO repo_parses VALUES(?,?,?,?,?) ON CONFLICT(repository_id,path,sha256) DO UPDATE SET revision=excluded.revision,data=excluded.data")?;
-                let mut insert_chunk = db.prepare_cached("INSERT INTO repo_chunks(repository_id,path,sha256,line,end_line,index_text) VALUES(?,?,?,?,?,?) ON CONFLICT DO NOTHING")?;
-                for (document, (analysis, chunks)) in batch.iter().zip(&rows) {
+                let mut insert_parse = db.batch(
+                    "INSERT INTO repo_parses VALUES",
+                    5,
+                    " ON CONFLICT(repository_id,path,sha256) DO UPDATE SET revision=excluded.revision,data=excluded.data",
+                );
+                let mut parse_bytes = 0usize;
+                for (document, (analysis, _)) in batch.iter().zip(&rows) {
                     if let Some((revision, analysis)) = analysis {
-                        insert_parse.execute(params![identifier, document.path, document.sha, revision, analysis])?;
-                    }
-                    for (line, end_line, text) in chunks {
-                        insert_chunk.execute(params![identifier, document.path, document.sha, line, end_line, text])?;
+                        if parse_bytes > 0 && parse_bytes + analysis.len() > SYNC_BATCH_BYTES {
+                            insert_parse.flush()?;
+                            parse_bytes = 0;
+                        }
+                        parse_bytes += analysis.len();
+                        insert_parse.push(params![
+                            identifier,
+                            document.path,
+                            document.sha,
+                            revision,
+                            analysis
+                        ])?;
+                        if parse_bytes >= SYNC_BATCH_BYTES {
+                            insert_parse.flush()?;
+                            parse_bytes = 0;
+                        }
                     }
                 }
+                insert_parse.flush()?;
+                let mut insert_chunk = db.batch(
+                    "INSERT INTO repo_chunks(repository_id,path,sha256,line,end_line,index_text) VALUES",
+                    6,
+                    " ON CONFLICT DO NOTHING",
+                );
+                let mut chunk_bytes = 0usize;
+                for (document, (_, chunks)) in batch.iter().zip(&rows) {
+                    for (line, end_line, text) in chunks {
+                        if chunk_bytes > 0 && chunk_bytes + text.len() > SYNC_BATCH_BYTES {
+                            insert_chunk.flush()?;
+                            chunk_bytes = 0;
+                        }
+                        chunk_bytes += text.len();
+                        insert_chunk.push(params![
+                            identifier,
+                            document.path,
+                            document.sha,
+                            line,
+                            end_line,
+                            text
+                        ])?;
+                        if chunk_bytes >= SYNC_BATCH_BYTES {
+                            insert_chunk.flush()?;
+                            chunk_bytes = 0;
+                        }
+                    }
+                }
+                insert_chunk.flush()?;
                 Ok(())
             })?;
-            start += batch.len();
+            start = end;
         }
         self.authorized(workspace,token,"collect",|db,p| {
             let repository=repo(db,p,string(args,"repository_id",100)?)?;let identifier=s(&repository,"id");
@@ -1439,16 +1736,20 @@ impl Store {
             let present:BTreeSet<&str>=documents.iter().map(|d|d.path.as_str()).collect();
             let removed:Vec<_>=before.keys().filter(|path|!present.contains(path.as_str())).cloned().collect();
             db.execute("DELETE FROM repo_heads WHERE repository_id=?",[identifier])?;
-            let mut insert_head=db.prepare_cached("INSERT INTO repo_heads VALUES(?,?,?)")?;
-            for document in &documents {insert_head.execute(params![identifier,document.path,document.sha])?;}
-            drop(insert_head);
+            let mut insert_head=db.batch("INSERT INTO repo_heads VALUES",3,"");
+            for document in &documents {insert_head.push(params![identifier,document.path,document.sha])?;}
+            insert_head.flush()?;
             db.execute("INSERT INTO repo_snapshots VALUES(?,?,?,?,?) ON CONFLICT DO NOTHING",params![identifier,s(&sync,"snapshot"),s(&sync,"manifest"),s(&sync,"metadata"),now()])?;
             db.execute("UPDATE repo_projects SET snapshot=?,generation=generation+1,metadata=?,updated_at=? WHERE id=?",params![s(&sync,"snapshot"),s(&sync,"metadata"),now(),identifier])?;
             db.execute("UPDATE repo_syncs SET state='complete' WHERE id=?",[s(&sync,"id")])?;
             invalidate(db,identifier)?;
-            for path in changed.iter().chain(&removed) {crate::invalidation::file_changed(db,&p.workspace,identifier,path,"repository_commit")?;crate::observer::forget_source(db,&p.workspace,identifier,&format!("file:{path}"))?;}
+            let affected:Vec<String>=changed.iter().chain(&removed).cloned().collect();
+            crate::invalidation::files_changed(db,&p.workspace,identifier,&affected,"repository_commit")?;
+            let observer_sources:Vec<String>=affected.iter().map(|path|format!("file:{path}")).collect();
+            crate::observer::forget_sources(db,&p.workspace,identifier,&observer_sources)?;
             let changed_paths:BTreeSet<&str>=changed.iter().map(String::as_str).collect();
-            for document in documents.iter().filter(|d|changed_paths.contains(d.path.as_str())) {crate::invalidation::record_file_chunks(db,&p.workspace,identifier,&document.path,&document.sha)?;}
+            let changed_docs:Vec<(&str,&str)>=documents.iter().filter(|d|changed_paths.contains(d.path.as_str())).map(|d|(d.path.as_str(),d.sha.as_str())).collect();
+            crate::invalidation::record_repository_file_chunks(db,&p.workspace,identifier,&changed_docs)?;
             for path in &removed {crate::invalidation::record_file_chunks(db,&p.workspace,identifier,path,"")?;}
             // Every chunk is that of a current file now. Releases up to 0.1.28 left the markers of chunks that an edit moved or removed.
             crate::invalidation::clear_stale_prefix(db,&p.workspace,crate::invalidation::CHUNK,&format!("{identifier}:"))?;
@@ -1506,7 +1807,10 @@ pub fn credential_sources(
          WHERE r.workspace_id=? AND d.present=1 AND ( \
             (json_extract(grant_.value,'$.type')='user' AND json_extract(grant_.value,'$.id')=i.external_id) OR \
             (json_extract(grant_.value,'$.type')='email' AND coalesce(json_extract(grant_.value,'$.email'),'')!='' \
-             AND lower(json_extract(grant_.value,'$.email')) IN (lower(coalesce(e.email,'')),lower(coalesce(o.email,'')))))",
+             AND lower(json_extract(grant_.value,'$.email')) IN (lower(coalesce(e.email,'')),lower(coalesce(o.email,'')))) OR \
+            (json_extract(grant_.value,'$.type')='domain' AND coalesce(json_extract(grant_.value,'$.domain'),'')!='' AND ( \
+             (instr(coalesce(e.email,''),'@')>0 AND lower(substr(coalesce(e.email,''),CAST(instr(coalesce(e.email,''),'@')+1 AS INTEGER)))=lower(json_extract(grant_.value,'$.domain'))) OR \
+             (instr(coalesce(o.email,''),'@')>0 AND lower(substr(coalesce(o.email,''),CAST(instr(coalesce(o.email,''),'@')+1 AS INTEGER)))=lower(json_extract(grant_.value,'$.domain'))))))",
         params![
             crate::connectors::identity_providers().to_string(),
             credential,
@@ -1551,11 +1855,18 @@ pub(crate) fn revoke_credential(
     // A queued job never retains the authority of a revoked credential.
     db.execute("UPDATE am_jobs SET state='cancelled',updated_at=? WHERE principal_hash IN (SELECT capability_hash FROM credentials WHERE id=?) AND state IN ('queued','retry','running')",params![now(),credential])?;
     // Cached answers produced under the revoked credential are no longer current.
-    let hash: String = db.query_row(
-        "SELECT capability_hash FROM credentials WHERE id=?",
-        [credential],
-        |r| r.get(0),
+    let (hash, memory_namespace): (String, Option<String>) = db.query_row(
+        "SELECT capability_hash,memory_namespace FROM credentials WHERE id=? AND workspace_id=?",
+        params![credential, workspace],
+        |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
+    // If the credential belongs to a private memory namespace, acquire `FOR
+    // UPDATE` on `am_memory_namespaces` so any in-flight `authorized_row_locked`
+    // writer in that namespace finishes before revocation commits (and any
+    // blocked writer fails its post-lock `authorize_hash` check).
+    if let Some(ns) = memory_namespace.as_deref() {
+        lock_namespace_for_erase(db, workspace, ns)?;
+    }
     let revoked_sources = credential_sources(db, workspace, credential)?;
     crate::invalidation::permissions_changed(
         db,
@@ -1841,6 +2152,7 @@ fn schema_digest() -> String {
         include_str!("projection_schema.sql"),
         include_str!("temporal_schema.sql"),
         include_str!("product_schema.sql"),
+        crate::work_state::SCHEMA,
         POSTGRES_PARENTS,
     ] {
         text.push_str(part);
@@ -2160,6 +2472,17 @@ pub(crate) fn namespace_write_lock(engine: crate::db::Engine) -> Option<&'static
     )
 }
 
+/// The statement that locks a namespace row for an intra-namespace serialized
+/// write (`work_state.write`) on PostgreSQL: `FOR NO KEY UPDATE` serializes
+/// writers in the same namespace against each other and against `FOR UPDATE`
+/// (`erase` / `revoke`), without blocking unrelated namespaces or shared-scope
+/// transactions.
+pub(crate) fn namespace_serialized_write_lock(engine: crate::db::Engine) -> Option<&'static str> {
+    (engine == crate::db::Engine::Postgres).then_some(
+        "SELECT 1 FROM am_memory_namespaces WHERE workspace_id=? AND name=? FOR NO KEY UPDATE",
+    )
+}
+
 /// The statement that locks a namespace row for an erase or a restore.
 const NAMESPACE_ERASE_LOCK: &str =
     "SELECT 1 FROM am_memory_namespaces WHERE workspace_id=? AND name=? FOR UPDATE";
@@ -2181,6 +2504,22 @@ pub(crate) fn lock_namespace_for_write(
     namespace: &str,
 ) -> Result<()> {
     if let Some(sql) = namespace_write_lock(db.engine()) {
+        let _ = db
+            .query_row(sql, params![workspace, namespace], |r| r.get::<_, i64>(0))
+            .optional()?;
+    }
+    Ok(())
+}
+
+/// Acquire `FOR NO KEY UPDATE` on `am_memory_namespaces` on PostgreSQL to
+/// serialize writers within the same namespace against each other and against
+/// `FOR UPDATE` (`erase` / `revoke`).
+pub(crate) fn lock_namespace_for_serialized_write(
+    db: &Connection,
+    workspace: &str,
+    namespace: &str,
+) -> Result<()> {
+    if let Some(sql) = namespace_serialized_write_lock(db.engine()) {
         let _ = db
             .query_row(sql, params![workspace, namespace], |r| r.get::<_, i64>(0))
             .optional()?;
@@ -2225,22 +2564,26 @@ pub(crate) fn invalidate_scope(
 
 #[cfg(test)]
 mod namespace_lock_tests {
-    use super::{namespace_erase_lock, namespace_write_lock};
+    use super::{namespace_erase_lock, namespace_serialized_write_lock, namespace_write_lock};
     use crate::db::Engine;
 
     /// On PostgreSQL a namespace write takes `FOR KEY SHARE`, which does not
     /// conflict with itself, so requests and jobs of one namespace do not
-    /// serialize; an erase takes `FOR UPDATE`, which conflicts with it.
-    /// SQLite takes no row lock.
+    /// serialize; an intra-namespace serialized write takes `FOR NO KEY UPDATE`;
+    /// an erase takes `FOR UPDATE`, which conflicts with both. SQLite takes no
+    /// row lock.
     #[test]
     fn namespace_writes_share_the_row_lock_and_erase_excludes_them() {
         let write = namespace_write_lock(Engine::Postgres).unwrap();
         assert!(write.ends_with(" FOR KEY SHARE"), "{write}");
         assert!(!write.contains("NO KEY UPDATE"), "{write}");
+        let serialized = namespace_serialized_write_lock(Engine::Postgres).unwrap();
+        assert!(serialized.ends_with(" FOR NO KEY UPDATE"), "{serialized}");
         let erase = namespace_erase_lock(Engine::Postgres).unwrap();
         assert!(erase.ends_with(" FOR UPDATE"), "{erase}");
         assert!(!erase.contains("NO KEY"), "{erase}");
         assert_eq!(namespace_write_lock(Engine::Sqlite), None);
+        assert_eq!(namespace_serialized_write_lock(Engine::Sqlite), None);
         assert_eq!(namespace_erase_lock(Engine::Sqlite), None);
     }
 }
@@ -2394,9 +2737,6 @@ mod reader_format_tests {
     /// last used by an unknown version, and creates nothing there.
     #[test]
     fn read_only_mode_names_a_missing_data_folder() {
-        if crate::db::postgres_configured() {
-            return;
-        }
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("typo");
         let Some(error) = Store::open_read_only(&missing).err() else {
