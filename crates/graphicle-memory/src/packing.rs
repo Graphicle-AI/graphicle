@@ -51,43 +51,7 @@ impl<'a> SegmentCounts<'a> {
     const SEGMENT: usize = 64;
 
     fn new(text: &'a str) -> Self {
-        let (mut starts, mut anchors) = (vec![0], vec![0]);
-        let mut previous: Option<char> = None;
-        for (i, c) in text.char_indices() {
-            let far = i >= starts[starts.len() - 1] + Self::SEGMENT;
-            if far {
-                let mut pushed = false;
-                if matches!(c, ' ' | '\t') && previous.is_some_and(|p| !p.is_whitespace()) {
-                    starts.push(i);
-                    anchors.push(i);
-                    pushed = true;
-                } else if c == '\n' {
-                    if let Some((rel_j, _)) = text[i + 1..]
-                        .char_indices()
-                        .find(|&(_, ch)| !matches!(ch, ' ' | '\t'))
-                        .filter(|&(_, ch)| !ch.is_whitespace())
-                    {
-                        starts.push(i + 1);
-                        anchors.push(i + 1 + rel_j);
-                        pushed = true;
-                    }
-                } else if c.is_ascii()
-                    && previous.is_some_and(|p| {
-                        (p.is_ascii_alphabetic() && !c.is_ascii_alphabetic())
-                            || (p.is_ascii_digit() && !c.is_ascii_digit())
-                    })
-                {
-                    starts.push(i);
-                    anchors.push(i);
-                    pushed = true;
-                }
-                if !pushed && i >= starts[starts.len() - 1] + Self::SEGMENT {
-                    starts.push(i);
-                    anchors.push(i);
-                }
-            }
-            previous = Some(c);
-        }
+        let (starts, anchors) = text::split_points(text, Self::SEGMENT);
         Self {
             text,
             starts,
@@ -1427,5 +1391,45 @@ impl NextFiles {
             listed.push(path.clone());
         }
         listed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every slice's count is the tokenizer's own: a split inside a long
+    /// word, before a tab or inside indentation would change it.
+    #[test]
+    fn slice_counts_equal_direct_counts() {
+        let texts = [
+            "The retry limit is five; see the parser and its tests.\n".repeat(6),
+            "supercalifragilisticexpialidocious".repeat(8),
+            "0123456789".repeat(30),
+            format!("{}\n{}return total;\n", "a = b;".repeat(12), " ".repeat(90)),
+            "value\t\tother\tname\n\t\tindented = 1;\n".repeat(8),
+            "línea única\n  über alles\n\u{a0}\u{3000}x é\n".repeat(8),
+            "設定は起動時に一度だけ読み込まれます。".repeat(8),
+            "----====____!!!!\r\n\r\n   \n".repeat(10),
+        ];
+        for text in &texts {
+            let ends: Vec<usize> = text
+                .char_indices()
+                .map(|(i, _)| i)
+                .chain([text.len()])
+                .collect();
+            let mut counts = SegmentCounts::new(text);
+            for &a in ends.iter().step_by(5) {
+                for &b in ends.iter().step_by(3).chain([&text.len()]) {
+                    if a <= b {
+                        assert_eq!(
+                            counts.count(a, b),
+                            text::count(&text[a..b]),
+                            "{a}..{b} of {text:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

@@ -280,27 +280,20 @@ pub fn locate(program: Option<&Path>, path: Option<&OsStr>) -> Option<PathBuf> {
         .find(|candidate| runnable(candidate))
 }
 
+/// Whether `path`, or the file its links lead to (package managers link
+/// programs into `PATH`), is a program that not everyone may write.
 fn runnable(path: &Path) -> bool {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let Ok(meta) = std::fs::symlink_metadata(path) else {
-            return false;
-        };
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            return false;
-        }
-        let mode = meta.permissions().mode();
-        if mode & 0o111 == 0 || mode & 0o002 != 0 {
-            return false;
-        }
-        let euid = unsafe { libc::geteuid() };
-        meta.uid() == euid || meta.uid() == 0
+        use std::os::unix::fs::PermissionsExt;
+        path.metadata().is_ok_and(|meta| {
+            let mode = meta.permissions().mode();
+            meta.is_file() && mode & 0o111 != 0 && mode & 0o002 == 0
+        })
     }
     #[cfg(not(unix))]
     {
-        std::fs::symlink_metadata(path)
-            .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_file())
+        path.is_file()
     }
 }
 
@@ -476,6 +469,26 @@ mod tests {
         std::os::unix::fs::symlink(cellar.join("graphicle"), links.join("graphicle")).unwrap();
         let found = locate(Some(&links.join("graphicle")), None).unwrap();
         assert_eq!(found.canonical().unwrap(), engine.canonical().unwrap());
+    }
+
+    /// A package manager links its programs into a folder of `PATH`: the
+    /// link's target is judged.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_engine_on_path_is_found_unless_everyone_may_write_its_target() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, mode, found) in [("good", 0o755, true), ("open", 0o757, false)] {
+            let engine = install(&dir.path().join(name).join("cellar"), mode);
+            let links = dir.path().join(name).join("bin");
+            std::fs::create_dir_all(&links).unwrap();
+            let link = links.join(ENGINE);
+            std::os::unix::fs::symlink(&engine, &link).unwrap();
+            assert_eq!(
+                locate(None, Some(links.as_os_str())),
+                found.then_some(link),
+                "{name}"
+            );
+        }
     }
 
     #[cfg(unix)]

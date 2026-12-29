@@ -855,7 +855,7 @@ pub fn connect_with(store: &Store, options: &Connect<'_>, policy: Policy) -> Res
         )));
     }
     let destination = if shipped {
-        agent_files::ensure_within_root(&folder, &destination, false)?
+        agent_files::project_file(&folder, &destination, false)?
     } else {
         destination
     };
@@ -1683,7 +1683,7 @@ fn read_hooks(client: &str, cwd: &Path) -> Result<(PathBuf, Value, Option<String
     let file = if user_hooks(client) {
         file
     } else {
-        agent_files::ensure_within_root(cwd, &file, false)?
+        agent_files::project_file(cwd, &file, false)?
     };
     let (document, text) = read_config(&file, "hook")?;
     Ok((file, document, text))
