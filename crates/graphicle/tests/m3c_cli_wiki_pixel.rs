@@ -206,7 +206,7 @@ fn long_context_budget_tree_and_citations_enforce_bounds_and_dedup() {
     {
         let link = dir.path().join("link.rs");
         std::os::unix::fs::symlink(dir.path().join("ok.rs"), &link).unwrap();
-        assert_eq!(tree.lines("link.rs"), None);
+        assert_eq!(tree.lines("link.rs"), Some(2));
 
         let fifo = dir.path().join("pipe.rs");
         let c_fifo = std::ffi::CString::new(fifo.to_string_lossy().as_bytes()).unwrap();

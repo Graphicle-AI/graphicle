@@ -1059,8 +1059,8 @@ fn every_sql_statement_on_namespaced_tables_is_scoped() {
             1,
             "the per-project queue byte bound, a total over every namespace that returns no row",
         ),
-        ("jobs.rs", "am_call_reservations", 11, JOB_QUEUE),
-        ("jobs.rs", "am_jobs", 32, JOB_QUEUE),
+        ("jobs.rs", "am_call_reservations", 10, JOB_QUEUE),
+        ("jobs.rs", "am_jobs", 33, JOB_QUEUE),
         ("jobs.rs", "am_model_cache", 1, JOB_QUEUE),
         ("jobs.rs", "am_model_calls", 6, JOB_QUEUE),
         (
