@@ -855,7 +855,9 @@ pub fn connect_with(store: &Store, options: &Connect<'_>, policy: Policy) -> Res
         )));
     }
     let destination = if shipped {
-        agent_files::project_file(&folder, &destination, false)?
+        // By the same spelling of the folder as the path has: on Windows a
+        // short name (`RUNNER~1`) or a mapped drive differs from the real one.
+        agent_files::project_file(options.cwd, &destination, false)?
     } else {
         destination
     };
