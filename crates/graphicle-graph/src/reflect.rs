@@ -833,7 +833,7 @@ pub fn resolve_canonical_id(
 /// out-of-root absolute paths, or links), cross-platform absolute paths,
 /// sensitive files, and links reaching another machine are refused; a share
 /// explicitly chosen by `--graph` (`Home::admits`) stays confined to its own
-/// root.
+/// root. On Windows the path comes back in its plain spelling, without `\\?\`.
 pub fn resolve_source_path(source: &str, graph: &Path) -> Option<PathBuf> {
     if source.is_empty() {
         return None;
@@ -918,7 +918,7 @@ pub fn resolve_source_path(source: &str, graph: &Path) -> Option<PathBuf> {
     if !home.is_file(&resolved) {
         return None;
     }
-    Some(resolved)
+    Some(fsutil::plain_root(&resolved))
 }
 /// The file whose content tells whether a learning is stale: what
 /// [`resolve_source_path`] finds, else the file the source names outside the
