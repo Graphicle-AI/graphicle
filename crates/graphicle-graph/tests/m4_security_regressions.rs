@@ -34,7 +34,8 @@ fn minimal_graph(nodes: Vec<Value>) -> Graph {
 #[test]
 fn finding_1_and_8_root_markers_and_source_reads_are_confined_and_redacted() {
     let dir = tempfile::tempdir().unwrap();
-    let top = dir.path().canonicalize().unwrap();
+    let real = dir.path().canonicalize().unwrap();
+    let top = graphicle::path_guard::resolve_missing(&real).unwrap();
     let proj = top.join("proj");
     let out = proj.join(".graphicle");
     let sub = proj.join("packages/app");

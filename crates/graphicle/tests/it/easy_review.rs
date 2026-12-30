@@ -286,6 +286,7 @@ fn backups_stay_out_of_git_and_out_of_the_evidence() {
     assert!(
         setup["files_changed"]
             .to_string()
+            .replace("\\\\", "/")
             .contains(".git/info/exclude"),
         "{setup:#}"
     );

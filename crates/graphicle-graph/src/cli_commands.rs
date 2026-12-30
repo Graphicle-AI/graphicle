@@ -1741,7 +1741,7 @@ mod clone_url_tests {
     #[test]
     fn read_confined_root_marker_enforces_size_type_unc_and_ceiling() {
         let dir = tempfile::tempdir().unwrap();
-        let top = dir.path().canonicalize().unwrap();
+        let top = crate::fsutil::plain_root(&dir.path().canonicalize().unwrap());
         let proj = top.join("proj");
         let sub = proj.join("sub");
         let outside = top.join("outside");

@@ -376,6 +376,7 @@ fn the_easy_flow_from_setup_to_uninstall() {
     assert!(
         setup["files_changed"]
             .to_string()
+            .replace("\\\\", "/")
             .contains(".git/info/exclude"),
         "{setup:#}"
     );

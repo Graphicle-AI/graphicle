@@ -1201,6 +1201,7 @@ mod tests {
 
     #[test]
     fn finds_a_session_log_by_id_and_skips_others() {
+        use crate::platform::CanonicalExt;
         let root = tempfile::tempdir().unwrap();
         let day = root.path().join("2026/10/27/abc-1");
         std::fs::create_dir_all(day.join("subagent/x")).unwrap();
@@ -1214,7 +1215,7 @@ mod tests {
         let given = json!({"transcript_path": day.join("session.jsonl")});
         assert_eq!(
             session_log_in(root.path(), &given),
-            Some(std::fs::canonicalize(day.join("session.jsonl")).unwrap())
+            Some(day.join("session.jsonl").canonical().unwrap())
         );
         // Outside sessions_root(), untrusted transcript_path is refused.
         assert_eq!(session_log(&given), None);

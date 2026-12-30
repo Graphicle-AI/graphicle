@@ -657,7 +657,7 @@ fn setup_then_one_mcp_session_answers_graph_and_memory_tools() {
     );
     assert!(!m.repo.join("AGENTS.md").exists());
     let mcp_file = m.repo.join(".mcp.json");
-    let settings = m.repo.join(".claude/settings.local.json");
+    let settings = m.repo.join(".claude").join("settings.local.json");
     for file in [&mcp_file, &settings] {
         assert!(
             report["files_changed"]

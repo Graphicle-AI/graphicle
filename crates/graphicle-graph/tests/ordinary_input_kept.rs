@@ -19,7 +19,8 @@ fn write(path: &Path, text: &str) -> PathBuf {
 
 fn temp() -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
+    let real = dir.path().canonicalize().unwrap();
+    let root = graphicle::path_guard::resolve_missing(&real).unwrap();
     (dir, root)
 }
 

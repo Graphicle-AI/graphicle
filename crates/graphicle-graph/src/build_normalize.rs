@@ -1367,7 +1367,7 @@ mod tests {
     #[test]
     fn an_output_folder_outside_the_project_keeps_its_root() {
         let dir = tempfile::tempdir().unwrap();
-        let top = dir.path().canonicalize().unwrap();
+        let top = crate::fsutil::plain_root(&dir.path().canonicalize().unwrap());
         let (proj, out) = (top.join("work/proj"), top.join("graphs/proj"));
         fs::create_dir_all(&proj).unwrap();
         fs::create_dir_all(&out).unwrap();
@@ -1395,7 +1395,7 @@ mod tests {
     #[test]
     fn infer_merge_root_confines_marker_inside_default_root() {
         let dir = tempfile::tempdir().unwrap();
-        let top = dir.path().canonicalize().unwrap();
+        let top = crate::fsutil::plain_root(&dir.path().canonicalize().unwrap());
         let proj = top.join("proj");
         let out = proj.join(".graphicle");
         let sub = proj.join("packages/app");
