@@ -3,6 +3,167 @@
 Notable changes to Graphicle: the graph engine (`graphicle-graph`), the memory
 library (`graphicle-memory`) and the `graphicle` program.
 
+## 0.1.30 - 2026-12-30
+
+Every crate is at 0.1.30, and `graphicle --version` prints
+`graphicle 0.1.30 (core)`. The Python and TypeScript SDKs are at 0.1.30 too.
+The engine follows Graphify 0.9.137 (0.1.29 followed 0.9.133) and reports
+it. The first sync after the update extracts every file again once (AST
+cache schema 19), so it takes longer than usual.
+
+This release hardens the server, the store and the engine. Most of that work,
+in the first three parts below, was contributed by @andreimerlescu (#128).
+
+### What you may notice after the update
+
+- Sign in to the web app again after the update, for example with
+  `graphicle open`. The browser's cookie now holds a random number in place
+  of the workspace's key, and nothing is kept in the page's storage. Signing
+  out, 12 hours or a restart of the server ends the session.
+- Large PostgreSQL stores: the first start changes the tables and builds new
+  indexes, which can take minutes. Stop the servers, workers and syncs of the
+  older version before it.
+- Redis queues: let the queue run empty, then update and restart the
+  coordinator and all its workers together. Requests are signed now and wait
+  in one stream for each model profile. A queue's name belongs to one
+  workspace.
+- A worker beside a server with a public address is started with
+  `GRAPHICLE_HOSTED=1`. Both then refuse private and loopback addresses that
+  a workspace supplied. The addresses in your own `models.json` keep working.
+- `graphicle wiki check` drafts corrections of memories only with
+  `--propose`.
+- `graphicle extract --postgres` reads the schema of a server on another
+  machine over TLS only, unless `GRAPHICLE_DATABASE_ALLOW_PLAINTEXT=1` is set.
+- The graph's MCP server does not start on every address of the computer
+  (`--host 0.0.0.0` or `::`) without an API key, unless
+  `GRAPHICLE_ALLOW_UNAUTHENTICATED_WILDCARD=1` is set.
+- `GRAPHICLE_CLAUDE_CLI_ARGS` takes no flag that changes what Claude Code may
+  do, what it reads or the form of its answer. The engine's README lists them.
+- Audio downloads use the proxy that `HTTPS_PROXY`, `HTTP_PROXY` or
+  `ALL_PROXY` names, and no longer one that only the system's settings name.
+- Over HTTP, only an owner's key or one that may collect refreshes a changed
+  folder before an answer, and on a server with a public address no key does.
+  Sync there.
+- `--read-only` refuses every command that writes, `sync` and `worker`
+  included, and a read-only server runs no background worker.
+- A request ends with status 504 after five minutes, or after an hour for
+  long work such as a sync, an export or MCP. The work itself goes on. At most
+  256 requests run at once. Two variables change these limits.
+- A workspace stores at most 256 credentials, and the global graph at most
+  500,000 nodes.
+- `graphicle graph clone` takes `https://` addresses, no longer `http://`. It
+  creates no symbolic links and leaves Git LFS files as pointers.
+- Files such as `prod.env` count as secrets and are not read.
+- A background job is not tried again when the cost of one of its model calls
+  is unknown, for example because its worker stopped in the middle of the
+  call. This keeps an answer from being paid for twice; start such a job
+  again yourself. After a short outage (a rate limit, a server error, a
+  timeout or a lost connection) jobs are tried again as before.
+- `graphicle see` names its pictures by step and action (`step-02-01.png`).
+- `/v1/workspaces/{w}/repos/{r}/commands` refuses operations that belong to
+  the whole workspace. Send those to the workspace's own route.
+- Rust files are read once more, so that long grouped `use` declarations are
+  complete.
+
+### Added
+
+- `--read-only` opens a PostgreSQL store too, also with a role that may only
+  `SELECT` or on a standby server.
+- `serve --no-worker` and `sync --no-link`, for several machines that share
+  one PostgreSQL store.
+- `GRAPHICLE_IGNORE_DB_PROFILES=1` uses the model profiles of the server's own
+  configuration only.
+- `graphicle uninstall --purge --drop-schema` also removes the store's schema
+  from its PostgreSQL server. Without `--drop-schema` the schema stays, and the
+  report names it. With `--yes`, neither asks again.
+- Deletion receipts say `complete: false` while an outside index still has to
+  remove its copy.
+
+### Fixed
+
+- Linking the projects of a workspace holds PostgreSQL's write lock only for
+  short steps, so a sync no longer waits for the whole of it.
+- The grammars for Erlang, HCL, Kotlin, PHP, Python, R and SQL no longer lose
+  memory, read past their input or slow down without bound on damaged files.
+- The memory that a long-running server keeps for the names it has read has a
+  limit.
+
+### Python and TypeScript SDKs
+
+- A memory filter such as `{"user_id": "alice", "run_id": "*"}` finds the
+  memories of any run, as the same condition inside `AND` did; it looked for
+  a run named `*`. An id given as an argument stays exact (#130, by
+  @leninworld).
+- Python: a connector deleted through one `Project` object is looked up again
+  by the others of the same client; they went on using the deleted id (#132,
+  by @leninworld).
+
+### The graph engine: Graphify 0.9.137
+
+#### New
+
+- Blood files (`.blood`) are read (Graphify 0.9.135 and 0.9.137): functions,
+  structs, enums, traits, effects, handlers, modules and the methods of
+  `impl` blocks are in the graph, with their calls and the types they name. A
+  dotted call into another file is linked only when a single definition fits.
+- `graphicle graph update --history` records the rebuilt graph in
+  `.graphicle/history.json` (Graphify 0.9.136). `graphicle graph history`
+  answers from that record: the graph at a commit or a time, when a node or a
+  link came and went, the source lines behind a fact, and an export to
+  SQLite. Nothing is recorded without `--history`.
+- OCaml files (`.ml` and `.mli`) are read in a scan; earlier releases found
+  them but took nothing from them. Modules, functors and the functions inside
+  them are in the graph (Graphify 0.9.134), and a qualified call such as `M.f`
+  links to the function it names, through `open`, module aliases and nested
+  modules.
+
+#### Changed links in the graph
+
+- Python, JavaScript, TypeScript, PHP and Ruby: creating an object links to
+  the class's constructor when it has one, and to the class when it has none
+  (Graphify 0.9.137). An update keeps this right when a constructor is added
+  or removed.
+- Graphify 0.9.134's fixes for calls:
+  - JavaScript and TypeScript: a bare call such as `fetch()` no longer links
+    to a class method of the same name. A call in an unnamed function at the
+    top of a file is linked from the file, also when the function comes from
+    another file.
+  - Ruby: `x.m()` links to the method of the class of `x`, no longer to any
+    method of that name in the file. `self.class.m()` links to the class's
+    own method.
+  - Rust: chained method calls such as `a.b().c()` are linked by the return
+    types that the methods declare.
+  - Scala: a call on a field, parameter or local value links to the method of
+    its type, inherited methods included.
+  - Zig: a method call on a value whose type the file states links to that
+    type's method.
+- Dart: a local variable or a call inside a function body is no longer listed
+  as a declaration of the file (Graphify 0.9.134). A typed local still links
+  the file to its type.
+- JavaScript and TypeScript: an import with a syntax error no longer links to a
+  name that its module does not define, as in Graphify.
+- PowerShell: `script:Foo` and `Foo` are one function, and `global:Foo` keeps
+  a node of its own beside a script's `Foo` (Graphify 0.9.134).
+
+#### Fixed in updates
+
+- An update of one JavaScript or TypeScript file keeps its links into
+  unchanged files that share a file name, and links that go through
+  `export const A = B`.
+- A file's label goes back to its plain name once the other file of that name
+  is deleted.
+- `cluster-only` and `label` keep external packages that have no link left.
+- An update that waited for another one is no longer lost when the next
+  update names its own files.
+
+#### Dependencies
+
+- New in the graph engine: `rusqlite`, with SQLite built in, for the export of
+  a graph's history, and the Blood grammar for tree-sitter.
+
+With thanks to the Graphify project, whose releases 0.9.134 to 0.9.137 these
+changes port.
+
 ## 0.1.29 - 2026-12-27
 
 Every crate is at 0.1.29, and `graphicle --version` prints
