@@ -121,7 +121,10 @@ use std::{
 /// Zig, Rust, Scala and Ruby receivers by type; bare JavaScript and
 /// TypeScript calls; the Blood language; and constructions that end on the
 /// constructor in Python, JavaScript, TypeScript, PHP and Ruby.
-pub const AST_CACHE_SCHEMA: i64 = 19;
+///
+/// 20 carries the module each Rust path call names and the inline modules
+/// that declare a Rust function (#133).
+pub const AST_CACHE_SCHEMA: i64 = 20;
 /// Where an AST entry lists the `target_file` stamps that named an existing
 /// file when it was written; a hit whose target is gone is a miss (#4185).
 pub const CACHED_TARGETS_KEY: &str = "_cached_target_files";

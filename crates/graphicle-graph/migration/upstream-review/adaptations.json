@@ -189,6 +189,24 @@
       "behavior": "A plain `type_identifier` reading `Self` is not collected as a type reference, so `fn new() -> Self` no longer mints the corpus-wide sourceless `self` stub or `references` edges to it; scoped `Self::Item` and other identifiers are unchanged.",
       "native_regression": "extractors::rust::tests::self_return_type_does_not_mint_a_sourceless_self_node",
       "oracle_adaptation": "None since the 0.9.76 pin: `Self` is in _RUST_BUILTIN_TYPES with the #3973 prelude filter (0.9.74), so the pinned _rust_collect_type_refs skips it where the 0.9.73 hunk `if text and text != \"Self\":` did. The pinned rust.py is the oracle unchanged."
+    },
+    {
+      "url": "https://github.com/Graphicle-AI/graphicle/issues/133",
+      "kind": "native_regression",
+      "reviewed_utc": "2027-01-01",
+      "behavior": "A call by a path carries the module it names (`rust_scope_path`), read through self, super, crate, the modules the file declares and the `use` that binds its first segment; a path into another crate is kept for the pass over files unless it starts with std, core or alloc. A function declared in an inline module lists its modules (`_rust_fn_modules`). The pinned extractor drops a call whose `use` names another crate.",
+      "native_regression": "tests/rust_path_calls.rs",
+      "oracle_adaptation": "None yet. Outputs with a module-qualified Rust call differ from the pinned rust.py by the two fields and by the calls it drops; nodes, edges and every other field are equal."
+    }
+  ],
+  "graphify/symbol_resolution.py": [
+    {
+      "url": "https://github.com/Graphicle-AI/graphicle/issues/133",
+      "kind": "native_regression",
+      "reviewed_utc": "2027-01-01",
+      "behavior": "`super::f()`, `self::f()` and `crate::f()` bind the one function of exactly the module named, and a path that starts with a crate of the corpus (its `[lib]` or package name) binds in that crate. The pinned rust_scoped_call_survivors refuses a bare super or crate and every other crate, and compares the written segments with folder names; it still decides a local path whose module is not found.",
+      "native_regression": "tests/rust_path_calls.rs",
+      "oracle_adaptation": "None; the compared resolver inputs hold no such call."
     }
   ],
   "graphify/extractors/sln.py": [

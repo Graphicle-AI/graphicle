@@ -295,6 +295,46 @@ fn first_segment(path: &str) -> &str {
     let first = path.split("::").next().unwrap_or("");
     trim(first.split('<').next().unwrap_or(""))
 }
+/// A name without the `r#` of a raw identifier.
+fn plain(name: &str) -> String {
+    let name = trim(name);
+    name.strip_prefix("r#").unwrap_or(name).to_string()
+}
+/// The segments of a path written in a call, and whether it starts with
+/// `::`. `None` when a segment is not a name (`Vec::<u8>`, `<T as U>`).
+fn path_segments(written: &str) -> Option<(Vec<String>, bool)> {
+    let written = trim(written);
+    let (absolute, path) = match written.strip_prefix("::") {
+        Some(path) => (true, path),
+        None => (false, written),
+    };
+    let segments = path.split("::").map(plain).collect::<Vec<_>>();
+    segments
+        .iter()
+        .all(|s| !s.is_empty() && s.chars().all(|c| c == '_' || c.is_alphanumeric()))
+        .then_some((segments, absolute))
+}
+/// The modules each inline module of the file declares (`mod a;` and
+/// `mod a { .. }`), by its path; the empty path is the file's own module.
+fn scan_modules(
+    scope: Node<'_>,
+    source: &[u8],
+    path: &mut Vec<String>,
+    out: &mut HashMap<Vec<String>, HashSet<String>>,
+) {
+    for item in children(scope).filter(|n| n.kind() == "mod_item") {
+        let Some(name) = item.child_by_field_name("name") else {
+            continue;
+        };
+        let name = plain(&read_text(name, source));
+        out.entry(path.clone()).or_default().insert(name.clone());
+        if let Some(body) = item.child_by_field_name("body") {
+            path.push(name);
+            scan_modules(body, source, path, out);
+            path.pop();
+        }
+    }
+}
 fn qualifier_type(path: Option<Node<'_>>, source: &[u8]) -> Option<String> {
     let last = type_last_segment(&read_text(path?, source));
     (last.chars().next().is_some_and(char::is_uppercase)
@@ -625,6 +665,8 @@ struct Body<'tree> {
     node: Node<'tree>,
     typ: Option<String>,
     key: Option<String>,
+    /// The inline module the function is written in.
+    module: Vec<String>,
 }
 struct Extractor<'source, 'tree> {
     source: &'source [u8],
@@ -687,6 +729,15 @@ struct Extractor<'source, 'tree> {
     /// `mod m { .. }` blocks declared in this file: a `m::f()` binds in-file
     /// only for one of them (Graphify 0.9.101).
     inline_mods: HashSet<String>,
+    /// The inline module being read, the modules each one declares, and the
+    /// path each `use` binds a name to, by inline module and for the whole
+    /// file (#133; paths as [`Extractor::rooted`] writes them).
+    module: Vec<String>,
+    declared_mods: HashMap<Vec<String>, HashSet<String>>,
+    use_paths: HashMap<(Vec<String>, String), BTreeSet<Vec<String>>>,
+    file_use_paths: HashMap<String, BTreeSet<Vec<String>>>,
+    /// The inline modules that declare each free function, by node id.
+    fn_modules: HashMap<String, BTreeSet<String>>,
     /// In-file calls written inside macro arguments, added after the parsed
     /// calls so a parsed call to the same target wins (Graphify 0.9.101).
     macro_arg_edges: Vec<Value>,
@@ -718,6 +769,86 @@ impl<'tree> Extractor<'_, 'tree> {
                 .iter()
                 .all(|r| matches!(r.as_str(), "crate" | "super" | "self"))
         })
+    }
+    /// `path`, written in the inline module being read, as seen from the
+    /// file's own module: `self::..` below it, `super::..` above it, and
+    /// `crate::..` or a crate's name as written.
+    fn rooted(&self, path: &[String], absolute: bool) -> Vec<String> {
+        let head = path[0].as_str();
+        let here = matches!(head, "self" | "super")
+            || self
+                .declared_mods
+                .get(&self.module)
+                .is_some_and(|mods| mods.contains(head));
+        if absolute || !here {
+            return path.to_vec();
+        }
+        let mut inline = self.module.clone();
+        let mut above = 0;
+        let mut rest = path;
+        while let Some((first, tail)) = rest.split_first() {
+            match first.as_str() {
+                "self" => {}
+                "super" if inline.pop().is_some() => {}
+                "super" => above += 1,
+                _ => break,
+            }
+            rest = tail;
+        }
+        let mut out = if above == 0 {
+            vec!["self".to_string()]
+        } else {
+            vec!["super".to_string(); above]
+        };
+        out.extend(inline);
+        out.extend_from_slice(rest);
+        out
+    }
+    /// Record the path a `use` binds a name to. A `*` binds no name here.
+    fn use_path(&mut self, info: &Value) {
+        let written = info["written"].as_str().unwrap_or("");
+        let (path, alias) = match written.split_once(" as ") {
+            Some((path, alias)) => (path, Some(plain(alias))),
+            None => (written, None),
+        };
+        let Some((path, absolute)) = path_segments(path) else {
+            return;
+        };
+        let Some(bound) = alias.or_else(|| path.last().cloned()) else {
+            return;
+        };
+        let path = self.rooted(&path, absolute);
+        self.use_paths
+            .entry((self.module.clone(), bound.clone()))
+            .or_default()
+            .insert(path.clone());
+        self.file_use_paths.entry(bound).or_default().insert(path);
+    }
+    /// The module a call's qualifier names, as [`Extractor::rooted`] writes
+    /// it: through `self`, `super`, `crate` and a leading `::`, a module
+    /// declared beside the caller, or the one path a `use` binds its first
+    /// segment to (#133). `None` for a type or a name the file does not
+    /// explain.
+    fn scope_path(&self, qualifier: &str) -> Option<Vec<String>> {
+        let (path, absolute) = path_segments(qualifier)?;
+        if path.last()?.chars().next().is_some_and(char::is_uppercase) {
+            return None;
+        }
+        let head = &path[0];
+        let declared = self
+            .declared_mods
+            .get(&self.module)
+            .is_some_and(|mods| mods.contains(head));
+        if absolute || declared || matches!(head.as_str(), "self" | "super" | "crate") {
+            return Some(self.rooted(&path, absolute));
+        }
+        let uses = self
+            .use_paths
+            .get(&(self.module.clone(), head.clone()))
+            .or_else(|| self.file_use_paths.get(head))?;
+        let mut full = uses.first().filter(|_| uses.len() == 1)?.clone();
+        full.extend_from_slice(&path[1..]);
+        Some(full)
     }
     /// The type of a receiver whose method is called in turn, from the one
     /// return type each call in the chain declares (Graphify 0.9.134, #6311).
@@ -1023,6 +1154,10 @@ impl<'tree> Extractor<'_, 'tree> {
                             self.file_item(make_id([self.stem.as_str(), name.as_str()]), &name);
                         self.node(&id, &format!("{name}()"), line);
                         self.edge(&self.file.clone(), &id, "contains", line, None);
+                        self.fn_modules
+                            .entry(id.clone())
+                            .or_default()
+                            .insert(self.module.join("::"));
                         id
                     };
                     if let Some(ret) = return_type(node, self.source, parent_type) {
@@ -1049,6 +1184,7 @@ impl<'tree> Extractor<'_, 'tree> {
                             node: body,
                             typ: parent_type.map(str::to_string),
                             key: parent_key.map(str::to_string),
+                            module: self.module.clone(),
                         });
                     }
                 }
@@ -1338,6 +1474,7 @@ impl<'tree> Extractor<'_, 'tree> {
                             // Call evidence as before; resolution drops it later.
                             self.edges.last_mut().unwrap()["_rust_use_group"] = json!(true);
                         } else if let Some(info) = path_info {
+                            self.use_path(&info);
                             self.edges.last_mut().unwrap()["_rust_use_module_path"] = info;
                         }
                     }
@@ -1360,6 +1497,7 @@ impl<'tree> Extractor<'_, 'tree> {
                                 );
                                 self.name_use(&name, &written, &scope_mods, reexport);
                                 if let Some(info) = path_info {
+                                    self.use_path(&info);
                                     self.edges.last_mut().unwrap()["_rust_use_module_path"] = info;
                                 }
                                 self.edges.last_mut().unwrap()["_rust_use_binding"] = json!(true);
@@ -1371,8 +1509,17 @@ impl<'tree> Extractor<'_, 'tree> {
             }
             _ => {}
         }
+        let module = (node.kind() == "mod_item")
+            .then(|| node.child_by_field_name("name"))
+            .flatten()
+            .map(|name| plain(&read_text(name, self.source)));
+        let entered = module.is_some();
+        self.module.extend(module);
         for n in children(node) {
             self.walk(n, None, None, None);
+        }
+        if entered {
+            self.module.pop();
         }
     }
     fn calls(
@@ -1531,7 +1678,9 @@ impl<'tree> Extractor<'_, 'tree> {
                         .map(|p| read_text(p, self.source))
                         .unwrap_or_default();
                     let head = trim(path.rsplit("::").next().unwrap_or(""));
-                    (path == "self" || self.inline_mods.contains(head))
+                    // A path into another crate names no module of this file.
+                    let outside = self.scope_path(&path).is_some_and(|p| names_crate(&p[0]));
+                    (path == "self" || (!outside && self.inline_mods.contains(head)))
                         .then(|| self.labels.get(&name).cloned())
                         .flatten()
                 } else {
@@ -1553,14 +1702,25 @@ impl<'tree> Extractor<'_, 'tree> {
                     // A module-qualified call goes to the cross-file pass with
                     // its qualifier, unless the `use` binding its first
                     // segment names another crate (`use std::fs; fs::read()`,
-                    // Graphify 0.9.101).
+                    // Graphify 0.9.101). With the module it names known, that
+                    // pass binds it there, another crate of the workspace
+                    // included (#133).
                     let qualifier = node
                         .child_by_field_name("function")
                         .and_then(|f| f.child_by_field_name("path"))
                         .map(|p| read_text(p, self.source))
                         .unwrap_or_default();
-                    if !qualifier.is_empty() && self.local_root(first_segment(&qualifier)) {
-                        self.raw_calls.push(json!({"caller_nid":caller,"callee":name,"is_member_call":false,"is_scoped_call":true,"scope_qualifier":qualifier,"source_file":self.path,"source_location":format!("L{}",node.start_position().row+1)}));
+                    let scope_path = self.scope_path(&qualifier);
+                    let wanted = match &scope_path {
+                        Some(path) => !matches!(path[0].as_str(), "std" | "core" | "alloc"),
+                        None => !qualifier.is_empty() && self.local_root(first_segment(&qualifier)),
+                    };
+                    if wanted {
+                        let mut call = json!({"caller_nid":caller,"callee":name,"is_member_call":false,"is_scoped_call":true,"scope_qualifier":qualifier,"source_file":self.path,"source_location":format!("L{}",node.start_position().row+1)});
+                        if let Some(path) = scope_path {
+                            call["rust_scope_path"] = json!(path.join("::"));
+                        }
+                        self.raw_calls.push(call);
                     }
                 } else if !hint.chained
                     && (hint.factory.is_some()
@@ -1591,6 +1751,10 @@ impl<'tree> Extractor<'_, 'tree> {
             self.calls(n, caller, self_type, self_key);
         }
     }
+}
+/// Whether a path's first segment names a crate, not a place in this one.
+pub(crate) fn names_crate(head: &str) -> bool {
+    !matches!(head, "crate" | "self" | "super")
 }
 fn scan_local_types(node: Node<'_>, source: &[u8], out: &mut HashSet<String>) {
     if matches!(
@@ -1759,6 +1923,11 @@ pub fn extract_rust(path: &Path) -> Value {
         use_roots: HashMap::new(),
         decl: crate::ids::DeclIdRegistry::new([file.as_str()]),
         inline_mods: HashSet::new(),
+        module: vec![],
+        declared_mods: HashMap::new(),
+        use_paths: HashMap::new(),
+        file_use_paths: HashMap::new(),
+        fn_modules: HashMap::new(),
         macro_arg_edges: vec![],
     };
     let mut mods = vec![tree.root_node()];
@@ -1771,6 +1940,12 @@ pub fn extract_rust(path: &Path) -> Value {
         }
         mods.extend(children(n));
     }
+    scan_modules(
+        tree.root_node(),
+        &source,
+        &mut vec![],
+        &mut ex.declared_mods,
+    );
     scan_local_types(tree.root_node(), &source, &mut ex.local_types);
     ex.node(&file, &name, 1);
     let mut items: HashMap<String, HashSet<(bool, String)>> = HashMap::new();
@@ -1828,6 +2003,7 @@ pub fn extract_rust(path: &Path) -> Value {
         .filter_map(|n| n["id"].as_str().map(str::to_string))
         .collect();
     for body in std::mem::take(&mut ex.bodies) {
+        ex.module = body.module;
         ex.calls(
             body.node,
             &body.id,
@@ -1849,6 +2025,12 @@ pub fn extract_rust(path: &Path) -> Value {
             && let Some(roots) = n["label"].as_str().and_then(|l| ex.use_roots.get(l))
         {
             n["_rust_use_roots"] = json!(roots);
+        }
+        // Only a function of an inline module carries its modules (#133).
+        if let Some(modules) = n["id"].as_str().and_then(|id| ex.fn_modules.get(id))
+            && modules.iter().any(|m| !m.is_empty())
+        {
+            n["_rust_fn_modules"] = json!(modules);
         }
     }
     ex.edges.retain(|e| {

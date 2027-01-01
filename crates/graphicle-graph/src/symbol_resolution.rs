@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 use unicode_normalization::UnicodeNormalization;
 
@@ -445,6 +445,284 @@ pub fn rust_scoped_call_survivors(
     }
     survivors
 }
+/// A package's library (its name in a path, and its file) and the crate root
+/// files its manifest names by path.
+#[derive(Default)]
+struct RustPackage {
+    library: Option<(String, PathBuf)>,
+    roots: HashSet<PathBuf>,
+}
+/// Where a Rust call's path leads (#133): the function of exactly the module
+/// named, by the files' places in their crates and the inline modules the
+/// extractor recorded. What one pass reads from disk is kept in it.
+#[derive(Default)]
+pub(crate) struct RustPaths {
+    crates: std::cell::RefCell<HashMap<String, Option<PathBuf>>>,
+    packages: std::cell::RefCell<HashMap<PathBuf, std::rc::Rc<RustPackage>>>,
+    root_dirs: std::cell::RefCell<HashMap<PathBuf, bool>>,
+}
+/// A module-qualified Rust call as the extractor recorded it: the qualifier
+/// as written, and the module it names ("" when the file does not say).
+pub(crate) struct RustScopedCall<'a> {
+    pub qualifier: &'a str,
+    pub path: &'a str,
+    pub caller_file: &'a str,
+}
+/// What the resolver asks about a candidate id.
+pub(crate) struct RustCandidates<'a> {
+    pub source_of: &'a dyn Fn(&str) -> String,
+    pub label_of: &'a dyn Fn(&str) -> String,
+    pub modules_of: &'a dyn Fn(&str) -> Option<Value>,
+}
+/// Where a local path starts: a module's folder, and the one crate root file
+/// it may name there (`None`: any).
+struct RustScope {
+    dir: PathBuf,
+    root_file: Option<PathBuf>,
+}
+impl RustPaths {
+    /// A source file under the scan root when relative.
+    fn located(file: &str) -> PathBuf {
+        match CRATE_BASE.with_borrow(Clone::clone) {
+            Some(base) => base.join(file),
+            None => PathBuf::from(file),
+        }
+    }
+    fn crate_of(&self, file: &str) -> Option<PathBuf> {
+        if let Some(found) = self.crates.borrow().get(file) {
+            return found.clone();
+        }
+        let found = rust_crate_root(file).map(PathBuf::from);
+        self.crates
+            .borrow_mut()
+            .insert(file.to_string(), found.clone());
+        found
+    }
+    fn package(&self, root: &Path) -> std::rc::Rc<RustPackage> {
+        if let Some(found) = self.packages.borrow().get(root) {
+            return found.clone();
+        }
+        let package = std::rc::Rc::new(Self::read_package(root).unwrap_or_default());
+        self.packages
+            .borrow_mut()
+            .insert(root.to_path_buf(), package.clone());
+        package
+    }
+    fn read_package(root: &Path) -> Option<RustPackage> {
+        let manifest = root.join("Cargo.toml");
+        if !crate::inputs::is_file(&manifest) {
+            return None;
+        }
+        crate::inputs::content(&manifest);
+        let data = crate::cargo_introspect::load_toml(&manifest).ok()?;
+        let named = |table: Option<&toml::Value>, key: &str| {
+            table
+                .and_then(|t| t.get(key))
+                .and_then(toml::Value::as_str)
+                .filter(|text| !text.is_empty())
+                .map(str::to_string)
+        };
+        // A target outside its package is not looked for: an absolute path
+        // can name another machine (GHSA-g6c9-j4vm-mwq4).
+        let inside = |path: String| {
+            Path::new(&path)
+                .components()
+                .all(|part| matches!(part, Component::Normal(_) | Component::CurDir))
+                .then(|| root.join(&path))
+        };
+        let package = Some(data.get("package")?);
+        let lib = data.get("lib");
+        let file = inside(named(lib, "path").unwrap_or_else(|| "src/lib.rs".into()));
+        let library = named(lib, "name")
+            .or_else(|| named(package, "name"))
+            .zip(file.clone().filter(|file| crate::inputs::is_file(file)))
+            .map(|(name, file)| (name.replace('-', "_"), file));
+        let mut roots = ["bin", "test", "example", "bench"]
+            .iter()
+            .filter_map(|kind| data.get(*kind).and_then(toml::Value::as_array))
+            .flatten()
+            .filter_map(|target| named(Some(target), "path"))
+            .chain(named(package, "build"))
+            .filter_map(inside)
+            .collect::<HashSet<_>>();
+        roots.extend(file);
+        Some(RustPackage { library, roots })
+    }
+    /// Whether a file is the root of a crate (a library, a program, a test,
+    /// an example, a benchmark or a build script), by Cargo's layout or its
+    /// manifest.
+    fn is_root(&self, path: &Path, krate: Option<&Path>) -> bool {
+        if path
+            .file_name()
+            .is_some_and(|name| name == "lib.rs" || name == "main.rs")
+        {
+            return true;
+        }
+        let (Some(krate), Some(parent)) = (krate, path.parent()) else {
+            return false;
+        };
+        (parent == krate && path.file_name().is_some_and(|name| name == "build.rs"))
+            || ["tests", "examples", "benches"]
+                .iter()
+                .any(|folder| parent == krate.join(folder))
+            || parent == krate.join("src").join("bin")
+            || self.package(krate).roots.contains(path)
+    }
+    /// The folder a file's child modules live in.
+    fn module_dir(path: &Path, is_root: bool) -> PathBuf {
+        let parent = path.parent().unwrap_or(Path::new(""));
+        if is_root || path.file_name().is_some_and(|name| name == "mod.rs") {
+            parent.to_path_buf()
+        } else {
+            parent.join(path.file_stem().unwrap_or_default())
+        }
+    }
+    /// The folder of the crate root a file that is none itself belongs to:
+    /// the nearest one above it, no higher than its package.
+    fn crate_dir(&self, path: &Path, krate: &Path) -> Option<PathBuf> {
+        let holds_root = |dir: &Path| {
+            if let Some(found) = self.root_dirs.borrow().get(dir) {
+                return *found;
+            }
+            let found = ["lib.rs", "main.rs"]
+                .iter()
+                .any(|name| crate::inputs::is_file(&dir.join(name)))
+                || self
+                    .package(krate)
+                    .roots
+                    .iter()
+                    .any(|root| root.parent() == Some(dir) && crate::inputs::is_file(root));
+            self.root_dirs.borrow_mut().insert(dir.to_path_buf(), found);
+            found
+        };
+        path.ancestors()
+            .skip(1)
+            .take_while(|dir| dir.starts_with(krate))
+            .find(|dir| holds_root(dir))
+            .map(Path::to_path_buf)
+    }
+    /// Where a path of the caller's own crate starts, and what follows.
+    fn scope<'p>(&self, path: &'p [&'p str], caller: &str) -> Option<(RustScope, &'p [&'p str])> {
+        let file = Self::located(caller);
+        let krate = self.crate_of(caller);
+        let is_root = self.is_root(&file, krate.as_deref());
+        let above = path.iter().take_while(|s| **s == "super").count();
+        let (dir, rest) = match path[0] {
+            "crate" if !is_root => (self.crate_dir(&file, krate.as_deref()?)?, &path[1..]),
+            "super" if is_root => return None,
+            "super" => (
+                Self::module_dir(&file, false)
+                    .ancestors()
+                    .nth(above)?
+                    .to_path_buf(),
+                &path[above..],
+            ),
+            _ => (Self::module_dir(&file, is_root), &path[1..]),
+        };
+        let root_file = is_root.then_some(file);
+        Some((RustScope { dir, root_file }, rest))
+    }
+    /// The free functions among `candidates` that the module `path` declares.
+    fn exact(
+        &self,
+        path: &str,
+        caller: &str,
+        candidates: &[String],
+        of: &RustCandidates<'_>,
+    ) -> Vec<String> {
+        let segments = path.split("::").collect::<Vec<_>>();
+        let outside = crate::extractors::rust::names_crate(segments[0]);
+        let local = if outside {
+            None
+        } else {
+            match self.scope(&segments, caller) {
+                Some(scope) => Some(scope),
+                None => return vec![],
+            }
+        };
+        let matches = |id: &String| -> Option<bool> {
+            let file = (of.source_of)(id);
+            let label = (of.label_of)(id);
+            if !file.ends_with(".rs") || label.starts_with('.') || !label.ends_with("()") {
+                return None;
+            }
+            let krate = self.crate_of(&file);
+            let place = Self::located(&file);
+            let (dir, root_file, rest) = match &local {
+                Some((scope, rest)) => (scope.dir.clone(), scope.root_file.clone(), *rest),
+                None => {
+                    let package = self.package(krate.as_deref()?);
+                    let (name, lib) = package.library.as_ref()?;
+                    if name != segments[0] {
+                        return None;
+                    }
+                    let dir = lib.parent()?.to_path_buf();
+                    (dir, Some(lib.clone()), &segments[1..])
+                }
+            };
+            let is_root = self.is_root(&place, krate.as_deref());
+            if is_root && root_file.is_some_and(|only| only != place) {
+                return None;
+            }
+            let wanted = rest.iter().fold(dir, |dir, segment| dir.join(segment));
+            let own = Self::module_dir(&place, is_root);
+            let modules = (of.modules_of)(id);
+            Some(match modules.as_ref().and_then(Value::as_array) {
+                Some(modules) => modules.iter().filter_map(Value::as_str).any(|module| {
+                    module
+                        .split("::")
+                        .filter(|segment| !segment.is_empty())
+                        .fold(own.clone(), |dir, segment| dir.join(segment))
+                        == wanted
+                }),
+                None => own == wanted,
+            })
+        };
+        candidates
+            .iter()
+            .filter(|id| matches(id) == Some(true))
+            .cloned()
+            .collect()
+    }
+    /// The functions a call can mean: those of the module its path names,
+    /// else what [`rust_scoped_call_survivors`] verifies. A path into another
+    /// crate binds only in the workspace's crate of that name.
+    pub(crate) fn targets(
+        &self,
+        call: &RustScopedCall<'_>,
+        candidates: &[String],
+        of: &RustCandidates<'_>,
+    ) -> Vec<String> {
+        if candidates.is_empty() {
+            return vec![];
+        }
+        let verified = || {
+            rust_scoped_call_survivors(
+                call.qualifier,
+                candidates,
+                of.source_of,
+                call.caller_file,
+                Some(of.label_of),
+            )
+        };
+        let names_crate = |path: &str| {
+            crate::extractors::rust::names_crate(path.split("::").next().unwrap_or(""))
+        };
+        if call.path.is_empty() {
+            let found = verified();
+            return if found.is_empty() && names_crate(call.qualifier) {
+                self.exact(call.qualifier, call.caller_file, candidates, of)
+            } else {
+                found
+            };
+        }
+        let found = self.exact(call.path, call.caller_file, candidates, of);
+        if found.is_empty() && !names_crate(call.path) {
+            return verified();
+        }
+        found
+    }
+}
 pub fn resolve_cross_file_raw_calls(
     per_file: &[Value],
     nodes: &[Value],
@@ -462,6 +740,11 @@ pub fn resolve_cross_file_raw_calls(
         .filter(|n| truthy(&n["id"]))
         .map(|n| (text(n, "id"), text(n, "label")))
         .collect();
+    let modules_by_id: HashMap<String, &Value> = nodes
+        .iter()
+        .filter_map(|n| Some((text(n, "id"), n.get("_rust_fn_modules")?)))
+        .collect();
+    let rust_paths = RustPaths::default();
     let mut resolved = Vec::new();
     for call in iter_raw_calls(per_file) {
         let callee = text(call, "callee");
@@ -482,15 +765,21 @@ pub fn resolve_cross_file_raw_calls(
                     .to_string()
             };
             let label_of = |id: &str| labels_by_id.get(id).cloned().unwrap_or_default();
-            let survivors = rust_scoped_call_survivors(
-                qualifier,
+            let survivors = rust_paths.targets(
+                &RustScopedCall {
+                    qualifier,
+                    path: &text(call, "rust_scope_path"),
+                    caller_file: &text(call, "source_file"),
+                },
                 labels
                     .get(&callee.to_lowercase())
                     .map(Vec::as_slice)
                     .unwrap_or_default(),
-                &source_of,
-                &text(call, "source_file"),
-                Some(&label_of),
+                &RustCandidates {
+                    source_of: &source_of,
+                    label_of: &label_of,
+                    modules_of: &|id| modules_by_id.get(id).map(|v| (*v).clone()),
+                },
             );
             let [target] = survivors.as_slice() else {
                 continue;
