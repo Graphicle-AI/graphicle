@@ -11,7 +11,8 @@ library (`graphicle-memory`) and the `graphicle` program.
   `module::f()` after `use other_crate::module`, bind in the other crate when
   it is part of the same graph. A call that could mean two functions stays
   without an edge, and so do a name reached through `pub use`, a `use` inside
-  a function body and a call inside a macro's arguments (#133).
+  a function body and a call inside a macro's arguments (#133, reported by
+  @KDet).
 - The first sync after the update extracts every file again once (AST cache
   schema 20).
 
