@@ -3,6 +3,18 @@
 Notable changes to Graphicle: the graph engine (`graphicle-graph`), the memory
 library (`graphicle-memory`) and the `graphicle` program.
 
+## Unreleased
+
+- Rust: a call of a function by a path gets its `calls` edge. `super::f()`,
+  `self::f()` and `crate::f()` bind the function of the module they name,
+  inline modules such as `mod tests` included. `other_crate::module::f()`, and
+  `module::f()` after `use other_crate::module`, bind in the other crate when
+  it is part of the same graph. A call that could mean two functions stays
+  without an edge, and so do a name reached through `pub use`, a `use` inside
+  a function body and a call inside a macro's arguments (#133).
+- The first sync after the update extracts every file again once (AST cache
+  schema 20).
+
 ## 0.1.30 - 2026-12-30
 
 Every crate is at 0.1.30, and `graphicle --version` prints

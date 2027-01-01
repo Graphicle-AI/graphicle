@@ -127,7 +127,7 @@ pub(crate) fn context_relation<'a>(relation: &'a str, source_file: &str) -> Opti
 /// incremental run's resolution context, for every path that builds one: a
 /// marker an extractor sets but this list omits is dropped, and an edge a
 /// full build finds goes missing after an update (Graphify 0.9.133, #6201).
-pub(crate) const CONTEXT_MARKERS: [&str; 32] = [
+pub(crate) const CONTEXT_MARKERS: [&str; 33] = [
     "_callable",
     "_callable_class",
     "_elixir_module",
@@ -135,6 +135,7 @@ pub(crate) const CONTEXT_MARKERS: [&str; 32] = [
     "_rust_impl_key",
     "_rust_declaration_count",
     "_rust_ret",
+    "_rust_fn_modules",
     "_ts_public_twin",
     "_py_property",
     "_java_ret",

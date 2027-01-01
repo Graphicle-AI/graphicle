@@ -3445,6 +3445,13 @@ pub fn bind_raw_calls<E: Rec, R: Rec>(
     // and the resolution context, for Kotlin `::name` (Graphify 0.9.129,
     // #5926), built on first use.
     let mut kotlin_reference_index: Option<KotlinReferenceIndex> = None;
+    // Where a Rust call's path leads, and the inline modules that declare
+    // each Rust function (#133).
+    let rust_paths = crate::symbol_resolution::RustPaths::default();
+    let rust_modules: FxHashMap<&str, &Value> = nodes
+        .iter()
+        .filter_map(|n| Some((s(n, "id"), field(n, "_rust_fn_modules")?)))
+        .collect();
     // The tables borrow from `edges`; new edges are appended after the loop.
     let mut added = vec![];
     for &rc in raw {
@@ -3499,12 +3506,18 @@ pub fn bind_raw_calls<E: Rec, R: Rec>(
             // tie-breakers (Graphify 0.9.101, #908).
             let source_of = |id: &str| id_source.get(id).copied().unwrap_or("").to_string();
             let label_of = |id: &str| id_label.get(id).copied().unwrap_or("").to_string();
-            let survivors = crate::symbol_resolution::rust_scoped_call_survivors(
-                rs(rc, "scope_qualifier").trim(),
+            let survivors = rust_paths.targets(
+                &crate::symbol_resolution::RustScopedCall {
+                    qualifier: rs(rc, "scope_qualifier").trim(),
+                    path: rs(rc, "rust_scope_path"),
+                    caller_file: sf,
+                },
                 labels.get(callee).map(Vec::as_slice).unwrap_or_default(),
-                &source_of,
-                sf,
-                Some(&label_of),
+                &crate::symbol_resolution::RustCandidates {
+                    source_of: &source_of,
+                    label_of: &label_of,
+                    modules_of: &|id| rust_modules.get(id).map(|v| (*v).clone()),
+                },
             );
             let caller = rs(rc, "caller_nid");
             if let [target] = survivors.as_slice()
