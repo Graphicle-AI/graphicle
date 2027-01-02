@@ -3,7 +3,15 @@
 Notable changes to Graphicle: the graph engine (`graphicle-graph`), the memory
 library (`graphicle-memory`) and the `graphicle` program.
 
-## Unreleased
+## 0.1.31 - 2027-01-02
+
+Every crate is at 0.1.31, and `graphicle --version` prints
+`graphicle 0.1.31 (core)`. The Python and TypeScript SDKs are at 0.1.31 too.
+The engine follows Graphify 0.9.137, as 0.1.30 did. The first sync after the
+update extracts every file again once (AST cache schema 20), so it takes
+longer than usual.
+
+### Fixed
 
 - Rust: a call of a function by a path gets its `calls` edge. `super::f()`,
   `self::f()` and `crate::f()` bind the function of the module they name,
@@ -20,12 +28,13 @@ library (`graphicle-memory`) and the `graphicle` program.
   behind references, `Box`, `Rc` and `Arc`. Generic parameters, `impl Trait`,
   type aliases and the elements of a collection get no edge this way (#133,
   reported by @KDet).
+
+### Added
+
 - Rust: when calls that name a function by its path could not be linked, the
   answers that list its callers (`get_neighbors`, `explain`, `affected` and
   `callers`) say how many there are and where the first five are, so a short
   list is not taken for a complete one (#133, reported by @KDet).
-- The first sync after the update extracts every file again once (AST cache
-  schema 20).
 
 ## 0.1.30 - 2026-12-30
 

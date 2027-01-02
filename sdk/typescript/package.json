@@ -1,6 +1,6 @@
 {
   "name": "@graphicle/sdk",
-  "version": "0.1.30",
+  "version": "0.1.31",
   "description": "Graphicle project evidence, memory, graph and workflow client",
   "private": true,
   "type": "module",
