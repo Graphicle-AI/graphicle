@@ -175,6 +175,7 @@ pub mod resolver_registry;
 /// Opt-in agent retrieval (`retrieve`, `retrieve_context`).
 pub mod retrieve;
 pub mod ruby_resolution;
+mod rust_unlinked;
 pub mod scip_ingest;
 /// Markdown section text for `section` and `get_section` (Graphify 0.9.110).
 pub mod sections;

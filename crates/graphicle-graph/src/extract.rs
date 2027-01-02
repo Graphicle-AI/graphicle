@@ -608,6 +608,14 @@ pub fn register_resolvers() {
         member_pass!("rust_associated_fn_calls", [".rs"], |p, n, e| {
             members::rust_associated_fn_calls(p, n, e)
         });
+        // Calls on a trait object, and the calls written as a path that
+        // stay without an edge (#133).
+        member_pass!("rust_trait_object_calls", [".rs"], |p, n, e| {
+            members::rust_trait_object_calls(p, n, e)
+        });
+        member_pass!("rust_unlinked_calls", [".rs"], |p, n, e| {
+            members::rust_unlinked_calls(p, n, &e[..])
+        });
         add(
             "vbnet_partial_calls",
             &[".vb"],
@@ -2407,7 +2415,12 @@ fn stamp_python_fixture_paths(per: &mut PerList, root: &Path) {
 }
 
 /// [`bind_raw_calls`] over the edge list in record form when it converts.
-fn bind_per_file<P: PerFile>(per: &[P], nodes: &[Value], edges: &mut EdgeList, root: &Path) {
+fn bind_per_file<P: PerFile>(
+    per: &[P],
+    nodes: &[Value],
+    edges: &mut EdgeList,
+    root: &Path,
+) -> Vec<(String, Value)> {
     let raw = raw_calls_of(per);
     match edges.records() {
         Some(records) => bind_raw_calls(&raw[..], nodes, records, &[], root),
@@ -2725,7 +2738,8 @@ fn assemble_records(
     stamp_python_fixture_paths(&mut per, root);
     if options.resolution_context_nodes.is_empty() && options.resolution_context_edges.is_empty() {
         let profiled = crate::profile::span("assemble.bind_raw_calls");
-        per_dispatch!(&per, p => bind_per_file(&p[..], &nodes, &mut edges, root));
+        let unlinked = per_dispatch!(&per, p => bind_per_file(&p[..], &nodes, &mut edges, root));
+        crate::rust_unlinked::keep(&mut nodes, unlinked);
         drop(profiled);
         let _profiled = crate::profile::span("assemble.run_defaults");
         run_defaults(paths, &mut per, &mut nodes, &mut edges);
@@ -2764,13 +2778,14 @@ fn assemble_records(
         );
         drop(ids);
         mark("context_nodes");
-        per_dispatch!(&per, p => bind_raw_calls(
+        let unlinked = per_dispatch!(&per, p => bind_raw_calls(
             &raw_calls_of(&p[..])[..],
             &resolution_nodes,
             edges,
             &options.resolution_context_edges,
             root,
         ));
+        crate::rust_unlinked::keep(&mut resolution_nodes, unlinked);
         mark("bind_raw_calls");
         let mut combined = edges.clone();
         combined.extend(options.resolution_context_edges.iter().cloned());
@@ -3248,13 +3263,16 @@ fn csharp_collapse_overloads(
         .filter(|c| keep.contains(c))
         .collect()
 }
+/// Returns the Rust calls of a module's function by path that end on none
+/// (#133), each with its caller, for [`crate::rust_unlinked::keep`].
 pub fn bind_raw_calls<E: Rec, R: Rec>(
     raw: &[&R],
     nodes: &[Value],
     edges: &mut Vec<E>,
     context_edges: &[Value],
     root: &Path,
-) {
+) -> Vec<(String, Value)> {
+    let mut unlinked = vec![];
     // C# overload index (0.9.95, #4584), built on first use.
     let mut overload_index: Option<OverloadIndex<'_>> = None;
     // Every table here is lookup-only, so hashing replaces ordered maps.
@@ -3520,6 +3538,20 @@ pub fn bind_raw_calls<E: Rec, R: Rec>(
                 },
             );
             let caller = rs(rc, "caller_nid");
+            let qualifier = rs(rc, "scope_qualifier");
+            // A path that names a type belongs to the associated-function pass.
+            if survivors.len() != 1 && extractors::rust::path_type(qualifier).is_none() {
+                let call = crate::rust_unlinked::PathCall {
+                    caller,
+                    callee,
+                    qualifier,
+                    root: rs(rc, "rust_scope_path").split("::").next().unwrap_or(""),
+                    typ: None,
+                    file: sf,
+                    line: rs(rc, "source_location"),
+                };
+                unlinked.extend(call.entry(&rust_paths));
+            }
             if let [target] = survivors.as_slice()
                 && target != caller
                 && existing.insert(pair_ids.pair(caller, target))
@@ -3934,6 +3966,7 @@ pub fn bind_raw_calls<E: Rec, R: Rec>(
         &mut existing,
         &mut pair_ids,
     );
+    unlinked
 }
 
 /// Id texts numbered once for the `(source, target)` pair tables of

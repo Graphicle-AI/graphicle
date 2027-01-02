@@ -726,6 +726,9 @@ pub fn call_graph_tool(
                 .unwrap_or("")
                 .to_lowercase();
             let mut lines = vec![format!("Neighbors of {}:", label_text(g, i))];
+            if "calls".contains(&filter) {
+                lines.extend(crate::rust_unlinked::note(g, i));
+            }
             lines.extend(neighbor_lines(g, i, &filter));
             Ok(cut_lines(
                 &lines,

@@ -13,6 +13,17 @@ library (`graphicle-memory`) and the `graphicle` program.
   without an edge, and so do a name reached through `pub use`, a `use` inside
   a function body and a call inside a macro's arguments (#133, reported by
   @KDet).
+- Rust: a method called on a trait object, such as `agent.ready()` with
+  `agent: &dyn Agent`, gets a `calls` edge to the trait's method, from any
+  file, and no longer to the method of the one `impl` in the same file. The
+  type is read from a parameter, a `let` or a struct field of the same file,
+  behind references, `Box`, `Rc` and `Arc`. Generic parameters, `impl Trait`,
+  type aliases and the elements of a collection get no edge this way (#133,
+  reported by @KDet).
+- Rust: when calls that name a function by its path could not be linked, the
+  answers that list its callers (`get_neighbors`, `explain`, `affected` and
+  `callers`) say how many there are and where the first five are, so a short
+  list is not taken for a complete one (#133, reported by @KDet).
 - The first sync after the update extracts every file again once (AST cache
   schema 20).
 

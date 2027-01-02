@@ -699,6 +699,47 @@ fn caller_rows(graph: &TerseGraph, target: &str) -> Vec<CallerRow> {
     rows
 }
 
+impl TerseGraph {
+    /// The line about Rust calls that name this function by path and have no
+    /// edge (#133).
+    fn unlinked_rust_calls(&self, node: &Value) -> Option<String> {
+        use crate::rust_unlinked::{Callee, FIELD};
+        let id = field(node, "id");
+        // A caller the answer lists is not missing.
+        let mut listed = self
+            .links
+            .iter()
+            .filter(|e| Self::relation_in(e, &["calls"]) && Self::edge_tgt(e) == id)
+            .map(Self::edge_src)
+            .collect::<HashSet<_>>();
+        listed.insert(id.clone());
+        let callee = Callee::of(&field(node, "label"), &field(node, "source_file"), || {
+            let related = |relations: &[&str], of: &HashSet<String>| {
+                let edges = self
+                    .links
+                    .iter()
+                    .filter(|e| Self::relation_in(e, relations));
+                edges
+                    .map(|e| (Self::edge_src(e), Self::edge_tgt(e)))
+                    .filter_map(|(a, b)| match (of.contains(&a), of.contains(&b)) {
+                        (true, _) => Some(b),
+                        (_, true) => Some(a),
+                        _ => None,
+                    })
+                    .collect::<HashSet<_>>()
+            };
+            let mut owners = related(&["method"], &HashSet::from([id]));
+            owners.extend(related(&["implements", "inherits"], &owners));
+            owners.iter().map(|owner| self.label_of(owner)).collect()
+        })?;
+        let others = self.order.iter().filter(|id| !listed.contains(*id));
+        callee.note(others.filter_map(|id| {
+            let node = self.nodes.get(id)?;
+            Some((node.get("source_file")?, node.get(FIELD)?))
+        }))
+    }
+}
+
 /// `cmd_def`: every definition of `name` (ambiguity is the answer here).
 pub fn cmd_def(graph: &TerseGraph, name: &str) -> Answer {
     let mut a = Answer::default();
@@ -812,6 +853,10 @@ pub fn cmd_callers_with(graph: &TerseGraph, name: &str, depth: u64, scan: Scanne
         None => None,
     };
     let Some(hits) = hits else {
+        // The scan would list these lines itself (#133).
+        if let Some(note) = graph.unlinked_rust_calls(node) {
+            a.out(note);
+        }
         a.out(
             "note: source cross-check skipped (the project folder could not be read); \
              graph callers may under-report",

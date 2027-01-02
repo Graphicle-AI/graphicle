@@ -407,6 +407,9 @@ fn query_loaded(
                     }
                 }
             }
+            if let Some(note) = crate::rust_unlinked::note(&g, i) {
+                out.line(format!("\n{note}"));
+            }
             if !connections.is_empty() {
                 out.line(format!("\nConnections ({}):", connections.len()));
                 connections.sort_by_key(|(_, nb, _)| std::cmp::Reverse(degrees[*nb]));

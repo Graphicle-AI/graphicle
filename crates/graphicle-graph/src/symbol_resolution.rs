@@ -452,6 +452,9 @@ struct RustPackage {
     library: Option<(String, PathBuf)>,
     roots: HashSet<PathBuf>,
 }
+/// The dependencies a manifest lists, by the name a path starts with, and
+/// whether each is a folder here (`path = ".."`).
+type RustDependencies = HashMap<String, bool>;
 /// Where a Rust call's path leads (#133): the function of exactly the module
 /// named, by the files' places in their crates and the inline modules the
 /// extractor recorded. What one pass reads from disk is kept in it.
@@ -460,6 +463,7 @@ pub(crate) struct RustPaths {
     crates: std::cell::RefCell<HashMap<String, Option<PathBuf>>>,
     packages: std::cell::RefCell<HashMap<PathBuf, std::rc::Rc<RustPackage>>>,
     root_dirs: std::cell::RefCell<HashMap<PathBuf, bool>>,
+    dependencies: std::cell::RefCell<HashMap<PathBuf, std::rc::Rc<RustDependencies>>>,
 }
 /// A module-qualified Rust call as the extractor recorded it: the qualifier
 /// as written, and the module it names ("" when the file does not say).
@@ -507,6 +511,64 @@ impl RustPaths {
             .borrow_mut()
             .insert(root.to_path_buf(), package.clone());
         package
+    }
+    /// Whether a path that starts with `head` leads into a package the
+    /// caller's manifest takes from elsewhere (a registry or a repository),
+    /// of which the project holds no source.
+    pub(crate) fn published(&self, head: &str, caller: &str) -> bool {
+        if !crate::extractors::rust::names_crate(head) {
+            return false;
+        }
+        let Some(root) = self.crate_of(caller) else {
+            return false;
+        };
+        let known = self.dependencies.borrow().get(&root).cloned();
+        let known = known.unwrap_or_else(|| {
+            let read = std::rc::Rc::new(Self::read_dependencies(&root));
+            let mut all = self.dependencies.borrow_mut();
+            all.insert(root.clone(), std::rc::Rc::clone(&read));
+            read
+        });
+        known.get(head) == Some(&false)
+    }
+    fn read_dependencies(root: &Path) -> RustDependencies {
+        let load = |folder: &Path| {
+            let manifest = folder.join("Cargo.toml");
+            if !crate::inputs::is_file(&manifest) {
+                return None;
+            }
+            crate::inputs::content(&manifest);
+            crate::cargo_introspect::load_toml(&manifest).ok()
+        };
+        let Some(data) = load(root) else {
+            return RustDependencies::default();
+        };
+        // What `name.workspace = true` stands for, read when one is met.
+        let shared = std::cell::LazyCell::new(|| {
+            root.ancestors()
+                .filter_map(load)
+                .find_map(|data| data.get("workspace").cloned())
+        });
+        let mut found = RustDependencies::default();
+        let targets = data.get("target").and_then(toml::Value::as_table);
+        let tables = std::iter::once(&data).chain(targets.into_iter().flat_map(|t| t.values()));
+        for table in tables {
+            for kind in ["dependencies", "dev-dependencies", "build-dependencies"] {
+                let listed = table.get(kind).and_then(toml::Value::as_table);
+                for (name, entry) in listed.into_iter().flatten() {
+                    let inherited = entry.get("workspace").and_then(toml::Value::as_bool);
+                    let entry = match inherited {
+                        Some(true) => shared
+                            .as_ref()
+                            .and_then(|w| w.get("dependencies")?.get(name)),
+                        _ => Some(entry),
+                    };
+                    let here = entry.is_none_or(|entry| entry.get("path").is_some());
+                    *found.entry(name.replace('-', "_")).or_default() |= here;
+                }
+            }
+        }
+        found
     }
     fn read_package(root: &Path) -> Option<RustPackage> {
         let manifest = root.join("Cargo.toml");
@@ -630,6 +692,24 @@ impl RustPaths {
         candidates: &[String],
         of: &RustCandidates<'_>,
     ) -> Vec<String> {
+        let functions = candidates
+            .iter()
+            .filter(|id| {
+                let label = (of.label_of)(id);
+                !label.starts_with('.') && label.ends_with("()")
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        self.declared_in(path, caller, &functions, of)
+    }
+    /// The items among `candidates` that the module `path` declares.
+    pub(crate) fn declared_in(
+        &self,
+        path: &str,
+        caller: &str,
+        candidates: &[String],
+        of: &RustCandidates<'_>,
+    ) -> Vec<String> {
         let segments = path.split("::").collect::<Vec<_>>();
         let outside = crate::extractors::rust::names_crate(segments[0]);
         let local = if outside {
@@ -642,8 +722,7 @@ impl RustPaths {
         };
         let matches = |id: &String| -> Option<bool> {
             let file = (of.source_of)(id);
-            let label = (of.label_of)(id);
-            if !file.ends_with(".rs") || label.starts_with('.') || !label.ends_with("()") {
+            if !file.ends_with(".rs") {
                 return None;
             }
             let krate = self.crate_of(&file);

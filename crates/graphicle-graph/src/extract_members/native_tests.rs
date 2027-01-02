@@ -8,7 +8,7 @@ use serde_json::Value;
 
 /// Every member pass, in registry order: the fixture wakes each of them, and
 /// none of the passes before them reads only JSON.
-const PASSES: [&str; 19] = [
+const PASSES: [&str; 21] = [
     "swift_member_calls",
     "python_member_calls",
     "typescript_member_calls",
@@ -20,6 +20,8 @@ const PASSES: [&str; 19] = [
     "php_member_calls",
     "rust_self_member_calls",
     "rust_associated_fn_calls",
+    "rust_trait_object_calls",
+    "rust_unlinked_calls",
     "elixir_import_targets",
     "elixir_qualified_calls",
     "kotlin_qualified_calls",
@@ -172,4 +174,70 @@ fn member_passes_on_records_extract_exactly_like_json() {
             "no call edge from a {suffix} file"
         );
     }
+}
+
+/// The passes for calls on a trait object and for path calls without an edge
+/// (#133), on files that give each of them something to do.
+#[test]
+fn rust_trait_objects_and_counted_calls_extract_exactly_like_json() {
+    let _serial = extractors::parse_cache::test_serial();
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let write = |rel: &str, text: &str| {
+        let path = root.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, text).unwrap();
+        path
+    };
+    let paths = vec![
+        write(
+            "src/agent.rs",
+            "pub trait Agent { fn ready(&self) -> bool; }\npub struct One;\nimpl Agent for One { fn ready(&self) -> bool { true } }\npub fn forget() {}\n",
+        ),
+        write(
+            "src/lib.rs",
+            "pub mod agent;\npub mod user;\npub use agent::forget;\n",
+        ),
+        write(
+            "src/user.rs",
+            "use crate::agent::{Agent, One};\npub fn check(agent: &dyn Agent) { agent.ready(); }\npub fn go() { crate::forget(); One::missing(); assert!(crate::agent::forget()); }\n",
+        ),
+    ];
+    let run = |json_only: bool, use_cache: bool| {
+        crate::resolver_registry::JSON_ONLY.with(|f| f.set(json_only));
+        NATIVE_RUNS.with(|runs| runs.borrow_mut().clear());
+        let out = extract(
+            &paths,
+            &ExtractOptions {
+                root: Some(root.clone()),
+                cache_root: Some(root.join(if json_only { "cache-json" } else { "cache-rec" })),
+                use_cache,
+                parallel: false,
+                ..Default::default()
+            },
+        );
+        crate::resolver_registry::JSON_ONLY.with(|f| f.set(false));
+        let runs = NATIVE_RUNS.with(|runs| std::mem::take(&mut *runs.borrow_mut()));
+        (serde_json::to_string(&out.unwrap()).unwrap(), runs)
+    };
+    for use_cache in [false, true, true] {
+        let (json, _) = run(true, use_cache);
+        let (records, runs) = run(false, use_cache);
+        for pass in ["rust_trait_object_calls", "rust_unlinked_calls"] {
+            assert!(runs.contains(&pass), "{pass} in {runs:?}");
+        }
+        assert_eq!(records, json, "cache {use_cache}");
+    }
+    let out: Value = serde_json::from_str(&run(false, false).0).unwrap();
+    let nodes = out["nodes"].as_array().unwrap();
+    let id = |label: &str| &nodes.iter().find(|n| n["label"] == label).unwrap()["id"];
+    let edges = out["edges"].as_array().unwrap();
+    assert!(
+        edges
+            .iter()
+            .any(|e| e["relation"] == "calls" && e["source"] == *id("check()"))
+    );
+    let go = nodes.iter().find(|n| n["label"] == "go()").unwrap();
+    let counted = go[crate::rust_unlinked::FIELD].as_array().unwrap();
+    assert_eq!(counted.len(), 3, "{counted:?}");
 }

@@ -197,6 +197,22 @@
       "behavior": "A call by a path carries the module it names (`rust_scope_path`), read through self, super, crate, the modules the file declares and the `use` that binds its first segment; a path into another crate is kept for the pass over files unless it starts with std, core or alloc. A function declared in an inline module lists its modules (`_rust_fn_modules`). The pinned extractor drops a call whose `use` names another crate.",
       "native_regression": "tests/rust_path_calls.rs",
       "oracle_adaptation": "None yet. Outputs with a module-qualified Rust call differ from the pinned rust.py by the two fields and by the calls it drops; nodes, edges and every other field are equal."
+    },
+    {
+      "url": "https://github.com/Graphicle-AI/graphicle/issues/133",
+      "kind": "native_regression",
+      "reviewed_utc": "2027-01-01",
+      "behavior": "A method called on a value whose written type is a trait object (`&dyn Agent`, `Box`, `Rc` or `Arc` of one; a parameter, a `let`, or a field of a struct of the same file) leaves a raw call with the trait's path (`rust_dyn_trait`) for a pass over all files, which binds the trait's own method, one written for `dyn Agent` itself, or a supertrait's. The pinned extractor binds the one method of that name in the file, often that of an `impl`.",
+      "native_regression": "tests/rust_trait_objects.rs",
+      "oracle_adaptation": "None yet. Outputs with a call on a trait object differ from the pinned rust.py by these edges and raw calls."
+    },
+    {
+      "url": "https://github.com/Graphicle-AI/graphicle/issues/133",
+      "kind": "native_regression",
+      "reviewed_utc": "2027-01-01",
+      "behavior": "Calls written as a path that end on no function are kept on the calling node (`_rust_unlinked_calls`: name, path, line and type), those in macro arguments and those with a builtin's name included, and counted in one line of get_neighbors, explain, affected and callers. Paths into the standard library or a published crate are left out.",
+      "native_regression": "tests/rust_path_calls.rs",
+      "oracle_adaptation": "None yet. Nodes that make such a call differ from the pinned output by the one field, and the four answers by the one line."
     }
   ],
   "graphify/symbol_resolution.py": [

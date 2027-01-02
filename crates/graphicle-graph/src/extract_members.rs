@@ -6477,6 +6477,253 @@ pub fn rust_associated_fn_calls<P: PerFile, E: Rec>(
     drop(seen);
     append(edges, added);
 }
+/// A method called on a trait object, `agent.ready()` with
+/// `agent: &dyn Agent` (#133), is the trait's: the one written for the trait
+/// object itself (`impl dyn Agent`), else the trait's own, else the one a
+/// supertrait declares. The trait is the one in the module its path names,
+/// else the one of that name the calling function, its type or its file
+/// refers to, else the one in a file the calling file imports. None, or
+/// several, bind nothing.
+pub fn rust_trait_object_calls<P: PerFile, E: Rec>(per: &[P], nodes: &[Value], edges: &mut Vec<E>) {
+    let raw = raw_calls_of(per)
+        .filter(|rc| !rs(*rc, "rust_dyn_trait").is_empty() && !rs(*rc, "callee").is_empty())
+        .collect::<Vec<_>>();
+    if raw.is_empty() {
+        return;
+    }
+    let by_id = nodes
+        .iter()
+        .filter(|n| s(n, "source_file").ends_with(".rs") && !s(n, "id").is_empty())
+        .map(|n| (s(n, "id"), n))
+        .collect::<FxHashMap<_, _>>();
+    let label = |id: &str| by_id.get(id).map_or("", |n| s(n, "label"));
+    let file = |id: &str| by_id.get(id).map_or("", |n| s(n, "source_file"));
+    let edges_ro: &[E] = edges;
+    // What a function, a type or a file refers to; who has which method; and
+    // which traits a trait extends.
+    let mut refers: FxHashMap<&str, Vec<&str>> = FxHashMap::default();
+    let mut owner: FxHashMap<&str, &str> = FxHashMap::default();
+    let mut methods: FxHashMap<(&str, &str), BTreeSet<&str>> = FxHashMap::default();
+    let mut above: FxHashMap<&str, Vec<&str>> = FxHashMap::default();
+    let mut contains: FxHashMap<&str, Vec<&str>> = FxHashMap::default();
+    // The node of `impl dyn Agent`, by its file and the trait's name.
+    let mut objects: FxHashMap<(&str, String), BTreeSet<&str>> = FxHashMap::default();
+    for e in edges_ro {
+        let (src, tgt) = (rs(e, "source"), rs(e, "target"));
+        if !by_id.contains_key(tgt) {
+            continue;
+        }
+        match rs(e, "relation") {
+            "references" | "imports_from" => refers.entry(src).or_default().push(tgt),
+            "contains" => {
+                refers.entry(src).or_default().push(tgt);
+                contains.entry(src).or_default().push(tgt);
+            }
+            "inherits" => above.entry(src).or_default().push(tgt),
+            "method" => {
+                let name = label(tgt)
+                    .trim_start_matches('.')
+                    .trim_end_matches(['(', ')']);
+                methods.entry((src, name)).or_default().insert(tgt);
+                owner.insert(tgt, src);
+                if let Some(of) = label(src).strip_prefix("dyn ") {
+                    let of = crate::extractors::rust::type_last_segment(
+                        of.split('+').next().unwrap_or(""),
+                    );
+                    objects.entry((file(src), of)).or_default().insert(src);
+                }
+            }
+            _ => {}
+        }
+    }
+    let file_nodes = by_id
+        .iter()
+        .filter(|(_, n)| {
+            let path = Path::new(s(n, "source_file"));
+            path.file_name().and_then(|f| f.to_str()) == Some(s(n, "label"))
+        })
+        .map(|(id, n)| (s(n, "source_file"), *id))
+        .collect::<FxHashMap<_, _>>();
+    let wanted = raw
+        .iter()
+        .filter_map(|rc| rs(*rc, "rust_dyn_trait").rsplit("::").next())
+        .collect::<FxHashSet<_>>();
+    let mut declared: FxHashMap<&str, Vec<String>> = FxHashMap::default();
+    for (id, n) in by_id.iter().filter(|(_, n)| wanted.contains(s(n, "label"))) {
+        let named = declared.entry(s(n, "label")).or_default();
+        named.push(id.to_string());
+    }
+    fn one(found: BTreeSet<&str>) -> Option<&str> {
+        found.first().copied().filter(|_| found.len() == 1)
+    }
+    let named = |from: Option<&str>, name: &str| -> BTreeSet<&str> {
+        let targets = from.and_then(|from| refers.get(from));
+        targets
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|id| label(id) == name)
+            .collect()
+    };
+    let paths = crate::symbol_resolution::RustPaths::default();
+    let trait_of = |caller: &str, path: &str| -> Option<&str> {
+        let (module, name) = path.rsplit_once("::").unwrap_or(("", path));
+        if !module.is_empty() {
+            let traits = declared.get(name).map(Vec::as_slice).unwrap_or_default();
+            let found = paths.declared_in(
+                module,
+                file(caller),
+                traits,
+                &crate::symbol_resolution::RustCandidates {
+                    source_of: &|id| file(id).to_string(),
+                    label_of: &|id| label(id).to_string(),
+                    modules_of: &|_| None,
+                },
+            );
+            if let [found] = found.as_slice() {
+                return by_id.get_key_value(found.as_str()).map(|(id, _)| *id);
+            }
+        }
+        let at = file_nodes.get(file(caller)).copied();
+        for from in [Some(caller), owner.get(caller).copied(), at] {
+            let found = named(from, name);
+            if !found.is_empty() {
+                return one(found);
+            }
+        }
+        let imported = at.and_then(|at| refers.get(at)).into_iter().flatten();
+        one(imported
+            .filter(|id| file_nodes.get(file(id)) == Some(*id))
+            .flat_map(|id| contains.get(id).into_iter().flatten())
+            .copied()
+            .filter(|id| label(id) == name)
+            .collect())
+    };
+    let method_of = |of: &str, name: &str| -> Option<&str> {
+        let own = objects.get(&(file(of), label(of).to_string()));
+        let own = own
+            .into_iter()
+            .flatten()
+            .filter_map(|id| methods.get(&(*id, name)))
+            .flatten()
+            .copied()
+            .collect::<BTreeSet<_>>();
+        if !own.is_empty() {
+            return one(own);
+        }
+        let mut seen = BTreeSet::new();
+        let mut level = vec![of];
+        while !level.is_empty() {
+            let found = level
+                .iter()
+                .filter_map(|id| methods.get(&(*id, name)))
+                .flatten()
+                .copied()
+                .collect::<BTreeSet<_>>();
+            if !found.is_empty() {
+                return one(found);
+            }
+            seen.extend(level.iter().copied());
+            level = level
+                .iter()
+                .filter_map(|id| above.get(id))
+                .flatten()
+                .copied()
+                .filter(|id| !seen.contains(id))
+                .collect();
+        }
+        None
+    };
+    let mut seen = pairs(edges_ro, true);
+    let mut added = vec![];
+    for rc in raw {
+        let target = trait_of(rs(rc, "caller_nid"), rs(rc, "rust_dyn_trait"))
+            .and_then(|of| method_of(of, rs(rc, "callee")));
+        if let Some(target) = target {
+            emit(&mut added, &mut seen, rc, target, "calls", true);
+        }
+    }
+    drop(seen);
+    append(edges, added);
+}
+/// Keep on each calling node the calls written as a path that no pass linked
+/// (#133): a type's function without an edge, and those the extractor only
+/// recorded to be counted. A module's function is kept where the calls are
+/// bound (`bind_raw_calls`).
+pub fn rust_unlinked_calls<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges: &[E]) {
+    let calls = raw_calls_of(per)
+        .filter_map(|rc| {
+            let typ = rc.rec_get("rust_scope_type").and_then(Value::as_str);
+            let call = |callee, root| crate::rust_unlinked::PathCall {
+                caller: rs(rc, "caller_nid"),
+                callee,
+                qualifier: rs(rc, "scope_qualifier"),
+                root,
+                typ,
+                file: rs(rc, "source_file"),
+                line: rs(rc, "source_location"),
+            };
+            match rs(rc, "rust_unlinked") {
+                "" if truthy(at(rc, "is_scoped_call"))
+                    && crate::extractors::rust::path_type(rs(rc, "scope_qualifier")).is_some() =>
+                {
+                    Some((call(rs(rc, "callee"), ""), true))
+                }
+                "" => None,
+                callee => Some((call(callee, rs(rc, "rust_scope_root")), false)),
+            }
+        })
+        .collect::<Vec<_>>();
+    if calls.is_empty() {
+        return;
+    }
+    // The methods each such caller is linked to, by name and owner.
+    let callers = calls
+        .iter()
+        .map(|(call, _)| call.caller)
+        .collect::<FxHashSet<_>>();
+    let called = edges
+        .iter()
+        .filter(|e| rs(*e, "relation") == "calls" && callers.contains(rs(*e, "source")))
+        .map(|e| (rs(e, "target"), rs(e, "source")))
+        .collect::<FxHashSet<_>>();
+    let targets = called.iter().map(|(t, _)| *t).collect::<FxHashSet<_>>();
+    let labels = nodes
+        .iter()
+        .map(|n| (s(n, "id"), s(n, "label")))
+        .collect::<FxHashMap<_, _>>();
+    let label = |id: &str| labels.get(id).copied().unwrap_or("");
+    let mut owners: FxHashMap<&str, Vec<&str>> = FxHashMap::default();
+    for e in edges.iter().filter(|e| rs(*e, "relation") == "method") {
+        if targets.contains(rs(e, "target")) {
+            owners
+                .entry(rs(e, "target"))
+                .or_default()
+                .push(label(rs(e, "source")));
+        }
+    }
+    let mut linked: FxHashSet<(&str, String, String)> = FxHashSet::default();
+    for (target, caller) in &called {
+        let name = label(target)
+            .trim_start_matches('.')
+            .trim_end_matches(['(', ')']);
+        for owner in owners.get(target).into_iter().flatten() {
+            let owner = crate::extractors::rust::type_last_segment(owner);
+            linked.insert((caller, name.to_string(), owner));
+        }
+    }
+    let paths = crate::symbol_resolution::RustPaths::default();
+    let kept = calls
+        .iter()
+        .filter_map(|(call, may_be_linked)| {
+            let (caller, entry) = call.entry(&paths)?;
+            let typ = entry["type"].as_str().unwrap_or("").to_string();
+            let known = (call.caller, call.callee.to_string(), typ);
+            (!may_be_linked || !linked.contains(&known)).then_some((caller, entry))
+        })
+        .collect();
+    crate::rust_unlinked::keep(nodes, kept);
+}
 pub fn rust_self_calls<P: PerFile, E: Rec>(per: &[P], nodes: &[Value], edges: &mut Vec<E>) {
     let mut labels: Index = BTreeMap::new();
     let mut impls: Index = BTreeMap::new();

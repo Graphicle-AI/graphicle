@@ -322,3 +322,264 @@ fn an_update_of_one_file_keeps_what_a_full_build_binds() {
     write("one/src/lib.rs", &format!("{lib}// changed\n"));
     assert_eq!(rebuild(true), wanted, "the called file changed");
 }
+
+/// A graph of `files` as a build writes it, and the answer about a node.
+struct Built {
+    _dir: tempfile::TempDir,
+    root: PathBuf,
+}
+impl Built {
+    fn new(files: &[(&str, &str)]) -> Self {
+        graphicle::rcfile::set_language_overrides(None);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let built = Self { _dir: dir, root };
+        for (rel, text) in files {
+            built.write(rel, text);
+        }
+        built.rebuild(false);
+        built
+    }
+    fn write(&self, rel: &str, text: &str) {
+        let path = self.root.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    fn rebuild(&self, incremental: bool) {
+        let options = graphicle::watch::RebuildOptions {
+            incremental,
+            acquire_lock: false,
+            no_cluster: true,
+            ..Default::default()
+        };
+        let done = graphicle::watch::rebuild(&self.root, &options).unwrap();
+        assert!(done.success);
+    }
+    fn neighbors(&self, file: &str, label: &str, filter: &str) -> String {
+        let path = self.root.join(".graphicle/graph.json");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let graph: Value = serde_json::from_str(&text).unwrap();
+        let nodes = graph["nodes"].as_array().unwrap();
+        let id = nodes
+            .iter()
+            .find(|n| {
+                let source = n["source_file"].as_str().unwrap().replace('\\', "/");
+                n["label"] == label && source == file
+            })
+            .unwrap_or_else(|| panic!("no {label} in {file}"))["id"]
+            .clone();
+        let context = graphicle::serve::load_context(&path).unwrap();
+        let args = serde_json::json!({"node_id": id, "relation_filter": filter});
+        graphicle::serve::call_graph_tool(&context, "get_neighbors", &args, None).unwrap()
+    }
+    /// The line about calls that were not linked, if there is one.
+    fn note(&self, file: &str, label: &str) -> Option<String> {
+        let answer = self.neighbors(file, label, "");
+        let mut notes = answer.lines().filter(|l| l.starts_with("Note: "));
+        let note = notes.next().map(str::to_string);
+        assert_eq!(notes.next(), None, "{answer}");
+        note
+    }
+}
+
+#[test]
+fn an_answer_counts_the_path_calls_it_could_not_link() {
+    let two = package("two") + "[dependencies]\none = { path = \"../one\" }\nserde = \"1\"\n";
+    let built = Built::new(&[
+        ("Cargo.toml", "[workspace]\nmembers = [\"one\", \"two\"]\n"),
+        ("one/Cargo.toml", &package("one")),
+        (
+            "one/src/lib.rs",
+            "mod store;\npub use store::forget;\npub struct Thing;\nimpl Thing { pub fn make() {} }\npub fn linked() {}\n",
+        ),
+        ("one/src/store.rs", "pub fn forget() {}\npub fn read() {}\n"),
+        ("two/Cargo.toml", &two),
+        (
+            "two/src/lib.rs",
+            "use one::Thing;\nuse std::fs;\nfn exported() { one::forget(); }\nfn again() { one::linked();\n    one::forget();\n}\nfn typed() { Thing::make(); }\nfn in_full() { one::Thing::make(); }\nfn elsewhere() { fs::read(); serde::read(); std::fs::read(); }\n",
+        ),
+    ]);
+    assert_eq!(
+        built.note("one/src/store.rs", "forget()").as_deref(),
+        Some(
+            "Note: 2 calls that name a `forget` by path could not be linked, so callers may be missing: two/src/lib.rs:L3 one::forget, two/src/lib.rs:L5 one::forget"
+        )
+    );
+    assert_eq!(
+        built.note("one/src/lib.rs", ".make()").as_deref(),
+        Some(
+            "Note: 2 calls that name a `make` by path could not be linked, so callers may be missing: two/src/lib.rs:L7 Thing::make, two/src/lib.rs:L8 one::Thing::make"
+        )
+    );
+    // Everything that names it is linked; a path into the standard library
+    // or a published crate names no function of this project.
+    assert_eq!(built.note("one/src/lib.rs", "linked()"), None);
+    assert_eq!(built.note("one/src/store.rs", "read()"), None);
+    let calls = built.neighbors("one/src/store.rs", "forget()", "calls");
+    assert!(calls.contains("\nNote: 2 calls"), "{calls}");
+    let contains = built.neighbors("one/src/store.rs", "forget()", "contains");
+    assert!(!contains.contains("Note: "), "{contains}");
+}
+
+#[test]
+fn a_call_counted_is_of_that_name_and_type() {
+    let built = Built::new(&[
+        ("Cargo.toml", &package("one")),
+        (
+            "src/lib.rs",
+            "mod a;\nmod b;\npub use a::go;\npub fn filter() {}\n",
+        ),
+        (
+            "src/a.rs",
+            "pub fn go() {}\npub fn stay() {}\npub struct Left;\nimpl Left { pub fn new() {} pub fn go() {} }\npub struct Right;\nimpl Right { pub fn new() {} }\n",
+        ),
+        (
+            "src/b.rs",
+            "use crate::a::Left as Renamed;\nfn through() { crate::go(); }\nfn checked() { assert!(crate::go()); }\nfn linked() { crate::a::go(); assert!(stay()); }\nfn named() { assert!(Renamed::new()); }\nfn built_in() { crate::filter(); }\nfn generic<T: Default>() { T::go(); }\nfn variant() { crate::a::Kind::Go(1); }\n",
+        ),
+    ]);
+    assert_eq!(
+        built.note("src/a.rs", "go()").as_deref(),
+        Some(
+            "Note: 2 calls that name a `go` by path could not be linked, so callers may be missing: src/b.rs:L2 crate::go, src/b.rs:L3 crate::go"
+        )
+    );
+    assert_eq!(built.note("src/a.rs", "stay()"), None);
+    assert_eq!(built.note("src/a.rs", ".go()"), None);
+    assert_eq!(
+        built.note("src/lib.rs", "filter()").as_deref(),
+        Some(
+            "Note: 1 call that names a `filter` by path could not be linked, so callers may be missing: src/b.rs:L6 crate::filter"
+        )
+    );
+    let text = std::fs::read_to_string(built.root.join(".graphicle/graph.json")).unwrap();
+    let graph: Value = serde_json::from_str(&text).unwrap();
+    let news = |owner: &str| {
+        let edges = graph.get("links").or_else(|| graph.get("edges")).unwrap();
+        let node = |id: &Value| {
+            let nodes = graph["nodes"].as_array().unwrap();
+            nodes.iter().find(|n| n["id"] == *id).unwrap().clone()
+        };
+        let edges = edges.as_array().unwrap().iter();
+        edges
+            .filter(|e| e["relation"] == "method" && node(&e["source"])["label"] == owner)
+            .map(|e| node(&e["target"]))
+            .find(|n| n["label"] == ".new()")
+            .unwrap()["id"]
+            .clone()
+    };
+    let context =
+        graphicle::serve::load_context(&built.root.join(".graphicle/graph.json")).unwrap();
+    for (owner, counted) in [("Left", true), ("Right", false)] {
+        let args = serde_json::json!({"node_id": news(owner)});
+        let answer =
+            graphicle::serve::call_graph_tool(&context, "get_neighbors", &args, None).unwrap();
+        assert_eq!(answer.contains("Note: 1 call that"), counted, "{answer}");
+    }
+}
+
+#[test]
+fn a_long_count_names_its_first_places() {
+    let callers = (0..7)
+        .map(|i| format!("fn c{i}() {{ crate::go(); }}\n"))
+        .collect::<String>();
+    let built = Built::new(&[
+        ("Cargo.toml", &package("one")),
+        ("src/lib.rs", "mod a;\nmod b;\npub use a::go;\n"),
+        ("src/a.rs", "pub fn go() {}\n"),
+        ("src/b.rs", &callers),
+    ]);
+    let note = built.note("src/a.rs", "go()").unwrap();
+    assert!(note.starts_with("Note: 7 calls that name"), "{note}");
+    assert!(
+        note.ends_with("src/b.rs:L5 crate::go, and 2 more"),
+        "{note}"
+    );
+}
+
+#[test]
+fn an_update_keeps_the_count_of_calls_not_linked() {
+    let caller = "fn go() { crate::forget(); }\n";
+    let store = "pub fn forget() {}\n";
+    let built = Built::new(&[
+        ("Cargo.toml", &package("one")),
+        (
+            "src/lib.rs",
+            "mod store;\nmod user;\npub use store::forget;\n",
+        ),
+        ("src/store.rs", store),
+        ("src/user.rs", caller),
+    ]);
+    let counted = built.note("src/store.rs", "forget()");
+    assert!(counted.is_some());
+    built.write("src/user.rs", &format!("{caller}// changed\n"));
+    built.rebuild(true);
+    assert_eq!(built.note("src/store.rs", "forget()"), counted);
+    built.write("src/store.rs", &format!("{store}// changed\n"));
+    built.rebuild(true);
+    assert_eq!(built.note("src/store.rs", "forget()"), counted);
+    built.write("src/user.rs", "fn go() { crate::store::forget(); }\n");
+    built.rebuild(true);
+    assert_eq!(built.note("src/store.rs", "forget()"), None);
+}
+
+#[test]
+fn a_caller_the_answer_lists_is_not_counted_as_missing() {
+    let built = Built::new(&[
+        ("Cargo.toml", &package("one")),
+        ("src/lib.rs", "mod a;\nmod b;\n"),
+        (
+            "src/a.rs",
+            "pub fn go(n: u8) { if n > 0 { assert!(crate::a::go(n - 1)); } }\n",
+        ),
+        (
+            "src/b.rs",
+            "fn listed() { crate::a::go(1); assert!(crate::a::go(2)); }\nfn missing() { assert!(crate::a::go(3)); }\n",
+        ),
+    ]);
+    assert_eq!(
+        built.note("src/a.rs", "go()").as_deref(),
+        Some(
+            "Note: 1 call that names a `go` by path could not be linked, so callers may be missing: src/b.rs:L2 crate::a::go"
+        )
+    );
+}
+
+#[test]
+fn the_commands_that_list_callers_count_them_too() {
+    let built = Built::new(&[
+        ("Cargo.toml", &package("one")),
+        ("src/lib.rs", "mod a;\nmod b;\npub use a::go;\n"),
+        ("src/a.rs", "pub fn go() {}\n"),
+        ("src/b.rs", "fn through() {\n    crate::go();\n}\n"),
+    ]);
+    let note = "Note: 1 call that names a `go` by path could not be linked, so callers may be missing: src/b.rs:L2 crate::go\n";
+    let path = built.root.join(".graphicle/graph.json");
+    let run = |args: &[&str]| {
+        let mut args = args.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        args.extend(["--graph".to_string(), path.to_string_lossy().into_owned()]);
+        graphicle::cli::run(&args).stdout
+    };
+    for args in [
+        &["explain", "go()"][..],
+        &["affected", "go()"],
+        &["affected", "go()", "--relation", "calls"],
+    ] {
+        let answer = run(args);
+        assert!(answer.contains(note), "{args:?}: {answer}");
+    }
+    let answer = run(&["affected", "go()", "--relation", "contains"]);
+    assert!(!answer.contains("Note: "), "{answer}");
+    // `callers` scans the source, which lists the line itself.
+    let answer = run(&["callers", "go"]);
+    assert!(
+        answer.contains("src/b.rs:2") && !answer.contains("Note: "),
+        "{answer}"
+    );
+    // Without the source it says how many there are.
+    let text = std::fs::read_to_string(&path).unwrap();
+    let graph: Value = serde_json::from_str(&text).unwrap();
+    let graph = graphicle::terse::TerseGraph::new(&graph, &built.root);
+    let answer = graphicle::terse::cmd_callers_with(&graph, "go", 1, &|_, _, _| None);
+    assert!(answer.out.contains(note), "{}", answer.out);
+}

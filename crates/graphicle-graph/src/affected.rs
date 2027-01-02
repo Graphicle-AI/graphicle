@@ -543,6 +543,11 @@ pub fn format_affected(
         ),
         format!("Depth: {depth}"),
     ];
+    if relations.iter().any(|relation| relation == "calls")
+        && let Some(seed) = graph.node_index(&json!(seed))
+    {
+        lines.extend(crate::rust_unlinked::note(graph, seed));
+    }
     if hits.is_empty() {
         lines.push("No affected nodes found.".into());
     }

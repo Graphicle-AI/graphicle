@@ -233,8 +233,9 @@ const EXPRESSION_MACROS: [&str; 25] = [
 ];
 /// `_rust_macro_arg_calls` (Graphify 0.9.101): the bare `f(...)` calls in a
 /// macro's token tree, by line: an identifier followed by a `(` token tree,
-/// not after `.`, `::`, `fn`, `$` or `#`.
-fn macro_arg_calls(token_tree: Node<'_>, source: &[u8]) -> Vec<(String, usize)> {
+/// not after `.`, `fn`, `$` or `#`. One after `::` comes with the path before
+/// it (#133).
+fn macro_arg_calls(token_tree: Node<'_>, source: &[u8]) -> Vec<(String, usize, Option<String>)> {
     let mut found = vec![];
     let mut stack = vec![token_tree];
     while let Some(tree) = stack.pop() {
@@ -251,17 +252,138 @@ fn macro_arg_calls(token_tree: Node<'_>, source: &[u8]) -> Vec<(String, usize)> 
             if next.kind() != "token_tree" || next.child(0).is_none_or(|c| c.kind() != "(") {
                 continue;
             }
-            if i > 0 && matches!(kids[i - 1].kind(), "." | "::" | "fn" | "$" | "#") {
+            if i > 0 && matches!(kids[i - 1].kind(), "." | "fn" | "$" | "#") {
                 continue;
+            }
+            let mut path = None;
+            if i > 0 && kids[i - 1].kind() == "::" {
+                let mut start = i;
+                while start > 1
+                    && kids[start - 1].kind() == "::"
+                    && matches!(
+                        kids[start - 2].kind(),
+                        "identifier" | "crate" | "self" | "super"
+                    )
+                {
+                    start -= 2;
+                }
+                // `::f()`, and a path this reading does not follow
+                // (`Vec::<u8>::f()`, `$crate::f()`).
+                if start == i || (start > 0 && matches!(kids[start - 1].kind(), "::" | "$" | ".")) {
+                    continue;
+                }
+                let end = kids[i - 1].start_byte();
+                path = Some(super::base::read_text_range(
+                    kids[start].start_byte(),
+                    end,
+                    source,
+                ));
             }
             let name = read_text(*child, source);
             if !name.is_empty() {
-                found.push((name, child.start_position().row + 1));
+                found.push((name, child.start_position().row + 1, path));
             }
         }
     }
-    found.sort_by_key(|(_, line)| *line);
+    found.sort_by_key(|(_, line, _)| *line);
     found
+}
+/// The type a call's path names before the function (#133): `Foo` for
+/// `a::Foo`, `Foo::<T>` and `<Foo>`, the trait for `<T as Trait>`. `None`
+/// for a module.
+pub(crate) fn path_type(qualifier: &str) -> Option<String> {
+    let mut path = trim(qualifier);
+    if let Some(inner) = path.strip_prefix('<') {
+        let inner = inner.strip_suffix('>').unwrap_or(inner);
+        path = inner.split_once(" as ").map_or(inner, |(_, of)| of);
+    }
+    let last = type_last_segment(path);
+    last.chars()
+        .next()
+        .is_some_and(char::is_uppercase)
+        .then_some(last)
+}
+/// Whether a path's first segment is a place no source of the project is in.
+pub(crate) fn standard_root(head: &str) -> bool {
+    matches!(head, "std" | "core" | "alloc" | "proc_macro") || RUST_PRIMITIVE_TYPES.contains(&head)
+}
+/// The trait behind a trait-object type (#133): `dyn Trait`, with further
+/// bounds, behind references, `Box`, `Rc` or `Arc`.
+#[derive(Clone, Debug, PartialEq)]
+struct TraitObject {
+    /// The trait's path as written, without generic arguments.
+    path: String,
+    /// Held by a `Box`, `Rc` or `Arc`, whose own methods come first.
+    pointer: bool,
+}
+const POINTERS: [&str; 3] = ["Box", "Rc", "Arc"];
+/// What a `Box`, `Rc` or `Arc` answers itself, not the trait object in it.
+const POINTER_METHODS: [&str; 16] = [
+    "as_mut",
+    "as_ref",
+    "borrow",
+    "borrow_mut",
+    "clone",
+    "clone_from",
+    "cmp",
+    "deref",
+    "deref_mut",
+    "eq",
+    "fmt",
+    "hash",
+    "into",
+    "ne",
+    "partial_cmp",
+    "to_string",
+];
+fn trait_object(ty: Node<'_>, source: &[u8]) -> Option<TraitObject> {
+    let mut ty = ty;
+    let mut pointer = false;
+    loop {
+        ty = match ty.kind() {
+            "reference_type" => ty.child_by_field_name("type")?,
+            // `(dyn A + Send)`; a tuple of one has a comma.
+            "tuple_type" if children(ty).all(|c| c.kind() != ",") => {
+                named(ty).next().filter(|_| named(ty).count() == 1)?
+            }
+            "bounded_type" => named(ty).next()?,
+            "higher_ranked_trait_bound" => ty.child_by_field_name("type")?,
+            "generic_type" if !pointer => {
+                let name = ty.child_by_field_name("type")?;
+                let name = type_last_segment(&read_text(name, source));
+                if !POINTERS.contains(&name.as_str()) {
+                    return None;
+                }
+                pointer = true;
+                named(ty.child_by_field_name("type_arguments")?).next()?
+            }
+            "dynamic_type" => {
+                let mut of = ty.child_by_field_name("trait")?;
+                if of.kind() == "higher_ranked_trait_bound" {
+                    of = of.child_by_field_name("type")?;
+                }
+                if of.kind() == "generic_type" {
+                    of = of.child_by_field_name("type")?;
+                }
+                return matches!(of.kind(), "type_identifier" | "scoped_type_identifier").then(
+                    || TraitObject {
+                        path: read_text(of, source),
+                        pointer,
+                    },
+                );
+            }
+            _ => return None,
+        };
+    }
+}
+/// The names a pattern binds (and the constants it compares with).
+fn pattern_names(pattern: Node<'_>, source: &[u8], out: &mut Vec<String>) {
+    if matches!(pattern.kind(), "identifier" | "shorthand_field_identifier") {
+        out.push(read_text(pattern, source));
+    }
+    for child in named(pattern) {
+        pattern_names(child, source, out);
+    }
 }
 /// `_rust_unwrap_receiver` (Graphify 0.9.133, #6243): a receiver without the
 /// parentheses and references around it.
@@ -291,7 +413,7 @@ fn return_type(function: Node<'_>, source: &[u8], self_type: Option<&str>) -> Op
     (!ret.is_empty() && !RUST_BUILTIN_TYPES.contains(&ret.as_str())).then_some(ret)
 }
 /// The first path segment of `a::b::C<T>`, without generic arguments.
-fn first_segment(path: &str) -> &str {
+pub(crate) fn first_segment(path: &str) -> &str {
     let first = path.split("::").next().unwrap_or("");
     trim(first.split('<').next().unwrap_or(""))
 }
@@ -667,6 +789,10 @@ struct Body<'tree> {
     key: Option<String>,
     /// The inline module the function is written in.
     module: Vec<String>,
+    /// What `Self` is there: the impl type, or the trait (#133).
+    owner: Option<String>,
+    type_params: HashSet<String>,
+    params: Option<Node<'tree>>,
 }
 struct Extractor<'source, 'tree> {
     source: &'source [u8],
@@ -741,6 +867,16 @@ struct Extractor<'source, 'tree> {
     /// In-file calls written inside macro arguments, added after the parsed
     /// calls so a parsed call to the same target wins (Graphify 0.9.101).
     macro_arg_edges: Vec<Value>,
+    /// The trait whose body is being walked, and what `Self` is in the
+    /// function whose calls are read (#133).
+    trait_name: Option<String>,
+    owner: Option<String>,
+    /// The fields of this file's structs that hold a trait object, by struct
+    /// and field name; `None` for one declared in two ways.
+    object_fields: HashMap<(String, String), Option<TraitObject>>,
+    /// The names in scope that hold a trait object, innermost last; `None`
+    /// hides an outer one.
+    objects: Vec<(String, Option<TraitObject>)>,
 }
 /// What a call's receiver expression says about its type (Graphify
 /// 0.9.133): the type whose in-file method is called, the written path of a
@@ -830,11 +966,20 @@ impl<'tree> Extractor<'_, 'tree> {
     /// segment to (#133). `None` for a type or a name the file does not
     /// explain.
     fn scope_path(&self, qualifier: &str) -> Option<Vec<String>> {
-        let (path, absolute) = path_segments(qualifier)?;
-        if path.last()?.chars().next().is_some_and(char::is_uppercase) {
-            return None;
-        }
-        let head = &path[0];
+        let path = self.full_path(qualifier)?;
+        let (written, _) = path_segments(qualifier)?;
+        let of_type = written
+            .last()?
+            .chars()
+            .next()
+            .is_some_and(char::is_uppercase);
+        (!of_type).then_some(path)
+    }
+    /// A path with what the file says about its first segment followed, as
+    /// [`Extractor::rooted`] writes it. `None` for a name nothing explains.
+    fn full_path(&self, written: &str) -> Option<Vec<String>> {
+        let (path, absolute) = path_segments(written)?;
+        let head = path.first()?;
         let declared = self
             .declared_mods
             .get(&self.module)
@@ -849,6 +994,185 @@ impl<'tree> Extractor<'_, 'tree> {
         let mut full = uses.first().filter(|_| uses.len() == 1)?.clone();
         full.extend_from_slice(&path[1..]);
         Some(full)
+    }
+    /// What a path starts with once a `use` that binds its first segment is
+    /// followed. `None` for the standard library.
+    fn path_root(&self, path: &str) -> Option<String> {
+        let first = first_segment(path);
+        let root = match self.scope_path(path) {
+            Some(path) => path[0].clone(),
+            None => match self.use_roots.get(first) {
+                Some(roots) => roots.iter().find(|root| !standard_root(root))?.clone(),
+                None => first.to_string(),
+            },
+        };
+        (!standard_root(&root)).then_some(root)
+    }
+    /// Record a call written as a path that no pass links, so that it can be
+    /// counted (#133). A path into the standard library is none.
+    fn unlinked(&mut self, caller: &str, callee: &str, qualifier: &str, line: usize) {
+        if qualifier.is_empty() || callee.chars().next().is_some_and(char::is_uppercase) {
+            return;
+        }
+        let Some(root) = self.path_root(qualifier) else {
+            return;
+        };
+        let mut call = json!({"caller_nid":caller,"rust_unlinked":callee,"scope_qualifier":qualifier,"rust_scope_root":root,"source_file":self.path,"source_location":format!("L{line}")});
+        if let Some(typ) = self.scope_type(qualifier) {
+            call["rust_scope_type"] = json!(typ);
+        }
+        self.raw_calls.push(call);
+    }
+    /// The type a call's path names, when [`path_type`] alone does not say
+    /// it: what `Self` is, and a type imported under another name. `""` for
+    /// a type parameter.
+    fn scope_type(&self, qualifier: &str) -> Option<String> {
+        let written = path_type(qualifier)?;
+        if !qualifier.contains("::") && self.type_params.contains(&written) {
+            return Some(String::new());
+        }
+        let named = if written == "Self" {
+            type_last_segment(self.owner.as_deref()?)
+        } else {
+            let uses = self
+                .use_paths
+                .get(&(self.module.clone(), written.clone()))
+                .or_else(|| self.file_use_paths.get(&written))?;
+            uses.first()
+                .filter(|_| uses.len() == 1 && !qualifier.contains("::"))?
+                .last()?
+                .clone()
+        };
+        (named != written).then_some(named)
+    }
+    /// The trait object an expression is, from the types written for names
+    /// and fields: `agent`, `&*agent`, `self.agent`, `agent.clone()` and
+    /// `Arc::clone(&agent)` (#133).
+    fn object_of(&self, value: Node<'_>) -> Option<TraitObject> {
+        let value = unwrap_receiver(value)?;
+        match value.kind() {
+            "identifier" => {
+                let name = read_text(value, self.source);
+                let (_, object) = self.objects.iter().rev().find(|(n, _)| *n == name)?;
+                object.clone()
+            }
+            "unary_expression" if value.child(0).is_some_and(|op| op.kind() == "*") => {
+                self.object_of(named(value).next()?)
+            }
+            "field_expression" => {
+                let of = unwrap_receiver(value.child_by_field_name("value")?)?;
+                if of.kind() != "self" || self.object_fields.is_empty() {
+                    return None;
+                }
+                let owner = type_last_segment(self.owner.as_deref()?);
+                let field = read_text(value.child_by_field_name("field")?, self.source);
+                self.object_fields.get(&(owner, field))?.clone()
+            }
+            "type_cast_expression" => trait_object(value.child_by_field_name("type")?, self.source),
+            "call_expression" => {
+                let function = value.child_by_field_name("function")?;
+                let (method, of) = match function.kind() {
+                    "field_expression" => (
+                        function.child_by_field_name("field")?,
+                        function.child_by_field_name("value")?,
+                    ),
+                    "scoped_identifier" => {
+                        let path = function.child_by_field_name("path")?;
+                        let path = type_last_segment(&read_text(path, self.source));
+                        if !POINTERS.contains(&path.as_str()) {
+                            return None;
+                        }
+                        let arguments = value.child_by_field_name("arguments")?;
+                        (
+                            function.child_by_field_name("name")?,
+                            named(arguments).next()?,
+                        )
+                    }
+                    _ => return None,
+                };
+                let held = |object: &TraitObject| object.pointer;
+                match read_text(method, self.source).as_str() {
+                    "clone" => self.object_of(of).filter(held),
+                    "as_ref" | "as_mut" => {
+                        self.object_of(of).filter(held).map(|object| TraitObject {
+                            pointer: false,
+                            ..object
+                        })
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+    /// Bring the names of a pattern into scope: one name of a trait-object
+    /// type holds it, any other hides a name that did.
+    fn bind_objects(&mut self, pattern: Node<'_>, object: Option<TraitObject>) {
+        if object.is_none() && self.objects.is_empty() {
+            return;
+        }
+        if pattern.kind() == "identifier" {
+            let name = read_text(pattern, self.source);
+            if object.is_some() || self.objects.iter().any(|(n, _)| *n == name) {
+                self.objects.push((name, object));
+            }
+            return;
+        }
+        let mut names = vec![];
+        pattern_names(pattern, self.source, &mut names);
+        names.retain(|name| self.objects.iter().any(|(n, _)| n == name));
+        self.objects
+            .extend(names.into_iter().map(|name| (name, None)));
+    }
+    /// The parameters of a function or closure, with the types written.
+    fn bind_parameters(&mut self, parameters: Node<'_>) {
+        for parameter in named(parameters) {
+            if parameter.kind() == "parameter" {
+                if let Some(pattern) = parameter.child_by_field_name("pattern") {
+                    let object = parameter
+                        .child_by_field_name("type")
+                        .and_then(|ty| trait_object(ty, self.source));
+                    self.bind_objects(pattern, object);
+                }
+            } else {
+                self.bind_objects(parameter, None);
+            }
+        }
+    }
+    /// The fields of a struct that hold a trait object.
+    fn read_object_fields(&mut self, item: Node<'_>, owner: &str) {
+        let Some(body) = item.child_by_field_name("body") else {
+            return;
+        };
+        let fields = if body.kind() == "ordered_field_declaration_list" {
+            named(body)
+                .filter(|n| !matches!(n.kind(), "attribute_item" | "visibility_modifier"))
+                .filter(|n| !n.is_extra())
+                .enumerate()
+                .map(|(i, ty)| (i.to_string(), Some(ty)))
+                .collect::<Vec<_>>()
+        } else {
+            named(body)
+                .filter(|n| n.kind() == "field_declaration")
+                .filter_map(|n| {
+                    let name = read_text(n.child_by_field_name("name")?, self.source);
+                    Some((name, n.child_by_field_name("type")))
+                })
+                .collect()
+        };
+        for (field, ty) in fields {
+            let object = ty.and_then(|ty| trait_object(ty, self.source));
+            let key = (owner.to_string(), field);
+            match self.object_fields.get_mut(&key) {
+                Some(known) if *known != object => *known = None,
+                Some(_) => {}
+                // A struct declared twice: a field only one of them types
+                // is not known either.
+                None => {
+                    self.object_fields.insert(key, object);
+                }
+            }
+        }
     }
     /// The type of a receiver whose method is called in turn, from the one
     /// return type each call in the chain declares (Graphify 0.9.134, #6311).
@@ -1185,6 +1509,11 @@ impl<'tree> Extractor<'_, 'tree> {
                             typ: parent_type.map(str::to_string),
                             key: parent_key.map(str::to_string),
                             module: self.module.clone(),
+                            owner: parent_type
+                                .map(str::to_string)
+                                .or_else(|| self.trait_name.clone()),
+                            type_params: self.type_params.clone(),
+                            params: node.child_by_field_name("parameters"),
                         });
                     }
                 }
@@ -1250,6 +1579,9 @@ impl<'tree> Extractor<'_, 'tree> {
                                 }
                             }
                         }
+                    }
+                    if node.kind() == "struct_item" {
+                        self.read_object_fields(node, &name);
                     }
                     if matches!(node.kind(), "struct_item" | "union_item") {
                         for field in children(node)
@@ -1328,9 +1660,11 @@ impl<'tree> Extractor<'_, 'tree> {
                     if node.kind() == "trait_item"
                         && let Some(body) = node.child_by_field_name("body")
                     {
+                        let outer = self.trait_name.replace(name);
                         for n in children(body) {
                             self.walk(n, Some(&id), None, None);
                         }
+                        self.trait_name = outer;
                     }
                 }
                 return;
@@ -1567,7 +1901,11 @@ impl<'tree> Extractor<'_, 'tree> {
             if let (Some(args), Some(invoked)) = (args, invoked)
                 && EXPRESSION_MACROS.contains(&read_text(invoked, self.source).as_str())
             {
-                for (callee, line) in macro_arg_calls(args, self.source) {
+                for (callee, line, path) in macro_arg_calls(args, self.source) {
+                    if let Some(path) = path {
+                        self.unlinked(caller, &callee, &path, line);
+                        continue;
+                    }
                     if callee.chars().next().is_some_and(char::is_uppercase)
                         || is_language_builtin(&callee)
                         || RUST_BUILTIN_TYPES.contains(&callee.as_str())
@@ -1596,6 +1934,7 @@ impl<'tree> Extractor<'_, 'tree> {
             let mut is_self = false;
             let mut qualifier: Option<String> = None;
             let mut hint = ReceiverHint::default();
+            let mut object = None;
             if let Some(function) = node.child_by_field_name("function") {
                 match function.kind() {
                     "identifier" => name = Some(read_text(function, self.source)),
@@ -1606,7 +1945,10 @@ impl<'tree> Extractor<'_, 'tree> {
                             .map(|n| read_text(n, self.source));
                         let receiver = function.child_by_field_name("value");
                         is_self = receiver.is_some_and(|n| n.kind() == "self");
-                        if let Some(receiver) = receiver.filter(|_| !is_self) {
+                        object = receiver
+                            .filter(|_| !is_self)
+                            .and_then(|receiver| self.object_of(receiver));
+                        if let Some(receiver) = receiver.filter(|_| !is_self && object.is_none()) {
                             hint = self.receiver_hint(receiver, self_type);
                             qualifier = hint.qualifier.take();
                         }
@@ -1627,7 +1969,28 @@ impl<'tree> Extractor<'_, 'tree> {
                     _ => {}
                 }
             }
-            if let Some(name) = name.filter(|s| {
+            let line = node.start_position().row + 1;
+            if let Some(object) = object {
+                // `agent.ready()` on a `dyn Agent` calls the trait's method,
+                // found once every file is read, never the method of that
+                // name one `impl` of this file has (#133).
+                // A trait of the standard library has no node.
+                if let Some(name) = name.filter(|name| {
+                    !(object.pointer && POINTER_METHODS.contains(&name.as_str()))
+                        && self.path_root(&object.path).is_some()
+                }) {
+                    let path = self.full_path(&object.path);
+                    let path = path.map_or_else(|| object.path.clone(), |path| path.join("::"));
+                    self.raw_calls.push(json!({"caller_nid":caller,"callee":name,"is_member_call":true,"rust_dyn_trait":path,"source_file":self.path,"source_location":format!("L{line}")}));
+                }
+            } else if let Some(name) = name.as_ref().filter(|s| scoped && is_language_builtin(s)) {
+                let path = node
+                    .child_by_field_name("function")
+                    .and_then(|f| f.child_by_field_name("path"))
+                    .map(|p| read_text(p, self.source))
+                    .unwrap_or_default();
+                self.unlinked(caller, name, &path, line);
+            } else if let Some(name) = name.filter(|s| {
                 !s.is_empty()
                     && !is_language_builtin(s)
                     && (!RUST_BUILTIN_TYPES.contains(&s.as_str()) || self.local_types.contains(s))
@@ -1720,7 +2083,12 @@ impl<'tree> Extractor<'_, 'tree> {
                         if let Some(path) = scope_path {
                             call["rust_scope_path"] = json!(path.join("::"));
                         }
+                        if let Some(typ) = self.scope_type(&qualifier) {
+                            call["rust_scope_type"] = json!(typ);
+                        }
                         self.raw_calls.push(call);
+                    } else {
+                        self.unlinked(caller, &name, &qualifier, line);
                     }
                 } else if !hint.chained
                     && (hint.factory.is_some()
@@ -1747,8 +2115,44 @@ impl<'tree> Extractor<'_, 'tree> {
                 }
             }
         }
+        // The names in scope that hold a trait object (#133).
+        let scope = self.objects.len();
+        if node.kind() == "closure_expression"
+            && let Some(parameters) = node.child_by_field_name("parameters")
+        {
+            self.bind_parameters(parameters);
+        }
+        let pattern = matches!(
+            node.kind(),
+            "let_declaration" | "let_condition" | "for_expression" | "match_arm"
+        )
+        .then(|| node.child_by_field_name("pattern"))
+        .flatten();
         for n in children(node) {
+            // The body of a `for` and the value of an arm see the pattern.
+            if node.kind() == "for_expression" && n.kind() == "block"
+                || node.kind() == "match_arm" && n.kind() == "=>"
+            {
+                self.bind_objects(pattern.unwrap_or(n), None);
+            }
             self.calls(n, caller, self_type, self_key);
+        }
+        match (node.kind(), pattern) {
+            ("let_declaration", Some(pattern)) => {
+                let value = node.child_by_field_name("value");
+                let object = match node.child_by_field_name("type") {
+                    Some(ty) => trait_object(ty, self.source),
+                    None => value.and_then(|value| self.object_of(value)),
+                };
+                self.bind_objects(pattern, object);
+            }
+            ("let_condition", Some(pattern)) => self.bind_objects(pattern, None),
+            (
+                "block" | "closure_expression" | "for_expression" | "match_arm" | "if_expression"
+                | "while_expression",
+                _,
+            ) => self.objects.truncate(scope),
+            _ => {}
         }
     }
 }
@@ -1929,6 +2333,10 @@ pub fn extract_rust(path: &Path) -> Value {
         file_use_paths: HashMap::new(),
         fn_modules: HashMap::new(),
         macro_arg_edges: vec![],
+        trait_name: None,
+        owner: None,
+        object_fields: HashMap::new(),
+        objects: vec![],
     };
     let mut mods = vec![tree.root_node()];
     while let Some(n) = mods.pop() {
@@ -2004,6 +2412,12 @@ pub fn extract_rust(path: &Path) -> Value {
         .collect();
     for body in std::mem::take(&mut ex.bodies) {
         ex.module = body.module;
+        ex.owner = body.owner;
+        ex.type_params = body.type_params;
+        ex.objects.clear();
+        if let Some(parameters) = body.params {
+            ex.bind_parameters(parameters);
+        }
         ex.calls(
             body.node,
             &body.id,
