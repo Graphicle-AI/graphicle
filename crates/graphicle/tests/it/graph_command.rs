@@ -253,14 +253,11 @@ fn the_built_engine_answers_through_graphicle_graph_as_it_does_directly() {
     let dir = scratch();
     let bin = dir.path().join("bin");
     let program = program_in(&bin);
-    #[cfg(unix)]
-    std::os::unix::fs::symlink(&engine, bin.join("graphicle-graph")).unwrap();
-    #[cfg(windows)]
-    std::fs::copy(
-        &engine,
-        bin.join(crate::child_env::program("graphicle-graph")),
-    )
-    .unwrap();
+    // Beside the program only a file of its own is taken, no symbolic link.
+    let beside = bin.join(crate::child_env::program("graphicle-graph"));
+    if std::fs::hard_link(&engine, &beside).is_err() {
+        std::fs::copy(&engine, &beside).unwrap();
+    }
     for args in [
         vec!["--version"],
         vec!["--help"],

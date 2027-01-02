@@ -238,16 +238,21 @@ fn deleting_reaches_only_conversations_stored_here_and_is_remembered() {
     }
     assert_eq!(f.text(&json!(kept)), "user: keep me\n");
 
+    // The whole sentence: a few digits can turn up in a checksum.
+    let recall = || {
+        let question = json!({"question":"What is the shed code?"});
+        f.call("recall_project", question).to_string()
+    };
+    let told = "The shed code is 4417.";
+    let recalled = recall();
+    assert!(recalled.contains(told), "{recalled}");
     let deleted = f.call(
         "delete_conversation",
         json!({"conversation_id":stored["source_id"]}),
     );
     assert_eq!(deleted["receipts"][0]["verified_local"], true, "{deleted}");
-    let recalled = f.call(
-        "recall_project",
-        json!({"question":"What is the shed code?"}),
-    );
-    assert!(!recalled.to_string().contains("4417"), "{recalled}");
+    let recalled = recall();
+    assert!(!recalled.contains(told), "{recalled}");
     let again = f.call("store_conversation", json!({"messages":messages}));
     assert_eq!(again["event"], "forgotten", "{again}");
     assert!(again["conversation_id"].is_null());
